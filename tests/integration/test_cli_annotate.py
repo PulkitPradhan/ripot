@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -142,6 +143,7 @@ def test_cli_dataset_annotate_help() -> None:
 
     help_res = runner.invoke(app, ["dataset", "annotate", "--help"])
     assert help_res.exit_code == 0, help_res.output
+    plain_help = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", help_res.stdout)
     for flag in (
         "--input",
         "--output",
@@ -151,7 +153,7 @@ def test_cli_dataset_annotate_help() -> None:
         "--only-uncertain",
         "--mark-disputed",
     ):
-        assert flag in help_res.stdout
+        assert flag in plain_help
 
 
 def test_cli_annotate_end_to_end_resume_and_correction(tmp_path: Path) -> None:
