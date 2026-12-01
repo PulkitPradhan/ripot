@@ -8,8 +8,8 @@ from collections.abc import Iterable
 DEFAULT_MAX_TEXT_LENGTH = 32_000
 TRUNCATION_MARKER = "\n... [TRUNCATED]"
 
-# Keep TAB (\x09), LF (\x0a), CR (\x0d); strip NUL, C0 controls, and DEL (\x7f).
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# Keep TAB (\x09), LF (\x0a), CR (\x0d); strip NUL, C0, DEL (\x7f), and C1 (\x80-\x9f).
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 # Redact Authorization headers, bearer/token auth schemes, and common GitHub token prefixes.
 _AUTH_HEADER_RE = re.compile(r"(?i)(authorization\s*[:=]\s*(?:bearer|token)?\s*)([^\s,;\"']+)")
