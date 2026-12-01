@@ -14,14 +14,15 @@ from ripot.github.sanitizer import (
 
 
 def test_sanitize_text_strips_null_and_control_chars_preserving_whitespace() -> None:
-    """Null bytes and non-printable ASCII controls must be stripped while keeping \\n/\\t/\\r."""
-    raw = "Hello\x00 World\x07!\n\tIndented\r\nLine\x1b[31mRed\x7f — café 🚀"
+    """Null bytes and non-printable C0/C1 controls must be stripped while keeping \\n/\\t/\\r."""
+    raw = "Hello\x00 World\x07!\n\tIndented\r\nLine\x1b[31mRed\x9b2J\x7f — café 🚀"
     cleaned = sanitize_text(raw)
-    assert cleaned == "Hello World!\n\tIndented\r\nLine[31mRed — café 🚀"
+    assert cleaned == "Hello World!\n\tIndented\r\nLine[31mRed2J — café 🚀"
     assert "\x00" not in cleaned
     assert "\x07" not in cleaned
     assert "\x1b" not in cleaned
     assert "\x7f" not in cleaned
+    assert "\x9b" not in cleaned
 
 
 def test_sanitize_text_truncation_and_bounds() -> None:
