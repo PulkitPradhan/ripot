@@ -1,0 +1,91 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ripot"
+version = "0.1.0"
+description = "Evidence-grounded repository triage and verification pipeline"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "httpx>=0.27",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "pyyaml>=6.0",
+    "rich>=13.9",
+    "tenacity>=9.0",
+    "typer>=0.12",
+]
+
+[project.optional-dependencies]
+eval = [
+    "numpy>=2.0",
+    "pandas>=2.2",
+    "scikit-learn>=1.5",
+]
+ml = [
+    "accelerate>=1.4",
+    "bitsandbytes>=0.45",
+    "datasets>=3.0",
+    "huggingface-hub>=0.28",
+    "peft>=0.14",
+    "safetensors>=0.5",
+    "sentence-transformers>=3.4",
+    "tokenizers>=0.21",
+    "torch>=2.7",
+    "transformers>=4.49",
+    "trl>=0.15",
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=1.13",
+    "pre-commit>=4.0",
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=6.0",
+    "respx>=0.22",
+    "ruff>=0.8",
+    "types-PyYAML>=6.0",
+]
+
+[project.scripts]
+ripot = "ripot.cli.main:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ripot"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests", "evaluation", "training"]
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "W",
+    "F",
+    "I",
+    "B",
+    "UP",
+    "SIM",
+    "RUF",
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["ripot", "evaluation", "training"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_configs = true
+warn_unreachable = true
+mypy_path = ["src", "."]
+explicit_package_bases = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+addopts = "-q"
+asyncio_default_fixture_loop_scope = "function"
