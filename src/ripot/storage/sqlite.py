@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -196,6 +197,17 @@ class CachedHTTPResponse:
     body_json: str
     fetched_at: str
     next_url: str | None = None
+
+
+@dataclass(frozen=True)
+class StoredIssueBundle:
+    """Typed issue bundle joined from SQLite tables for dataset extraction."""
+
+    repository: RepositoryRecord | None
+    issue: IssueRecord
+    comments: list[IssueCommentRecord]
+    timeline_events: list[TimelineEventRecord]
+    related_pull_requests: list[PullRequestRecord]
 
 
 class SQLiteStore:
@@ -914,6 +926,93 @@ class SQLiteStore:
         row = self.connection.execute(f"SELECT COUNT(*) AS cnt FROM {table_name}").fetchone()
         return int(row["cnt"]) if row is not None else 0
 
+    def iter_issue_bundles(
+        self,
+        repo_full_name: str | None = None,
+    ) -> Iterator[StoredIssueBundle]:
+        """Yield typed joined issue bundles ordered deterministically."""
+        conn = self.connection
+        if repo_full_name is not None:
+            issue_rows = conn.execute(
+                """
+                SELECT * FROM issues
+                WHERE repo_full_name = ?
+                ORDER BY repo_full_name, issue_number
+                """,
+                (repo_full_name,),
+            ).fetchall()
+        else:
+            issue_rows = conn.execute(
+                """
+                SELECT * FROM issues
+                ORDER BY repo_full_name, issue_number
+                """
+            ).fetchall()
+
+        repo_cache: dict[str, RepositoryRecord | None] = {}
+        all_prs: list[PullRequestRecord] | None = None
+
+        for issue_row in issue_rows:
+            rname = str(issue_row["repo_full_name"])
+            issue_num = int(issue_row["issue_number"])
+
+            if rname not in repo_cache:
+                repo_row = conn.execute(
+                    "SELECT * FROM repositories WHERE full_name = ?",
+                    (rname,),
+                ).fetchone()
+                repo_cache[rname] = (
+                    _row_to_repository_record(repo_row) if repo_row is not None else None
+                )
+
+            if all_prs is None:
+                pr_rows = conn.execute(
+                    "SELECT * FROM pull_requests ORDER BY repo_full_name, pr_number"
+                ).fetchall()
+                all_prs = [_row_to_pr_record(row) for row in pr_rows]
+
+            comment_rows = conn.execute(
+                """
+                SELECT * FROM issue_comments
+                WHERE repo_full_name = ? AND issue_number = ?
+                ORDER BY created_at, comment_id
+                """,
+                (rname, issue_num),
+            ).fetchall()
+            timeline_rows = conn.execute(
+                """
+                SELECT * FROM timeline_events
+                WHERE repo_full_name = ? AND issue_number = ?
+                ORDER BY created_at, event_key
+                """,
+                (rname, issue_num),
+            ).fetchall()
+
+            comments = [_row_to_comment_record(row) for row in comment_rows]
+            timeline_events = [_row_to_timeline_record(row) for row in timeline_rows]
+
+            timeline_pr_refs: set[tuple[str, int]] = set()
+            for ev in timeline_events:
+                if ev.source_number is not None and (
+                    ev.source_type == "pull_request" or ev.event_type == "connected"
+                ):
+                    timeline_pr_refs.add((ev.source_repo or rname, ev.source_number))
+
+            related_prs = [
+                pr
+                for pr in all_prs
+                if (pr.repo_full_name == rname and issue_num in pr.closing_issue_numbers)
+                or ((pr.repo_full_name, pr.pr_number) in timeline_pr_refs)
+            ]
+
+            yield StoredIssueBundle(
+                repository=repo_cache[rname],
+                issue=_row_to_issue_record(issue_row),
+                comments=comments,
+                timeline_events=timeline_events,
+                related_pull_requests=related_prs,
+            )
+
     def export_jsonl(self, output_path: Path, repo_full_name: str | None = None) -> int:
         """Export joined issue bundles (repo + issue + comments + timeline + PRs) to JSONL."""
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1161,3 +1260,134 @@ def _serialize_pr_row(row: sqlite3.Row) -> dict[str, Any]:
         "observed_at": row["observed_at"],
         "fetched_at": row["fetched_at"],
     }
+
+
+def _coerce_timeline_status(value: object) -> TimelineStatus:
+    raw = str(value)
+    if raw == "ok":
+        return "ok"
+    if raw == "missing":
+        return "missing"
+    if raw == "forbidden":
+        return "forbidden"
+    if raw == "error":
+        return "error"
+    return "pending"
+
+
+def _row_to_repository_record(row: sqlite3.Row) -> RepositoryRecord:
+    return RepositoryRecord(
+        full_name=str(row["full_name"]),
+        owner=str(row["owner"]),
+        name=str(row["name"]),
+        default_branch=row["default_branch"],
+        description=sanitize_optional_text(row["description"]),
+        stars=int(row["stars"]),
+        forks=int(row["forks"]),
+        open_issues_count=int(row["open_issues_count"]),
+        language=row["language"],
+        license_spdx=row["license_spdx"],
+        is_fork=bool(row["is_fork"]),
+        parent_full_name=row["parent_full_name"],
+        has_issues=bool(row["has_issues"]),
+        contributing_text=sanitize_optional_text(row["contributing_text"]),
+        contributing_url=row["contributing_url"],
+        source_url=str(row["source_url"]),
+        observed_at=str(row["observed_at"]),
+        raw_json=str(row["raw_json"]),
+        fetched_at=str(row["fetched_at"]),
+    )
+
+
+def _row_to_issue_record(row: sqlite3.Row) -> IssueRecord:
+    return IssueRecord(
+        repo_full_name=str(row["repo_full_name"]),
+        issue_number=int(row["issue_number"]),
+        issue_id=int(row["issue_id"]),
+        node_id=row["node_id"],
+        title=sanitize_text(str(row["title"]), max_length=2048),
+        body=sanitize_optional_text(row["body"]),
+        state=str(row["state"]),
+        state_reason=row["state_reason"],
+        author_login=row["author_login"],
+        author_association=row["author_association"],
+        assignees=_safe_json_str_list(row["assignees_json"]),
+        labels=_safe_json_str_list(row["labels_json"]),
+        comments_count=int(row["comments_count"]),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        closed_at=row["closed_at"],
+        html_url=row["html_url"],
+        source_url=str(row["source_url"]),
+        observed_at=str(row["observed_at"]),
+        timeline_status=_coerce_timeline_status(row["timeline_status"]),
+        raw_json=str(row["raw_json"]),
+        fetched_at=str(row["fetched_at"]),
+    )
+
+
+def _row_to_comment_record(row: sqlite3.Row) -> IssueCommentRecord:
+    return IssueCommentRecord(
+        repo_full_name=str(row["repo_full_name"]),
+        comment_id=int(row["comment_id"]),
+        issue_number=int(row["issue_number"]),
+        author_login=row["author_login"],
+        author_association=row["author_association"],
+        body=sanitize_optional_text(row["body"]),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        html_url=row["html_url"],
+        source_url=str(row["source_url"]),
+        observed_at=str(row["observed_at"]),
+        raw_json=str(row["raw_json"]),
+        fetched_at=str(row["fetched_at"]),
+    )
+
+
+def _row_to_timeline_record(row: sqlite3.Row) -> TimelineEventRecord:
+    return TimelineEventRecord(
+        repo_full_name=str(row["repo_full_name"]),
+        issue_number=int(row["issue_number"]),
+        event_key=str(row["event_key"]),
+        event_type=str(row["event_type"]),
+        actor_login=row["actor_login"],
+        commit_id=row["commit_id"],
+        source_type=row["source_type"],
+        source_number=int(row["source_number"]) if row["source_number"] is not None else None,
+        source_repo=row["source_repo"],
+        created_at=row["created_at"],
+        source_url=str(row["source_url"]),
+        observed_at=str(row["observed_at"]),
+        raw_json=str(row["raw_json"]),
+        fetched_at=str(row["fetched_at"]),
+    )
+
+
+def _row_to_pr_record(row: sqlite3.Row) -> PullRequestRecord:
+    return PullRequestRecord(
+        repo_full_name=str(row["repo_full_name"]),
+        pr_number=int(row["pr_number"]),
+        pr_id=int(row["pr_id"]),
+        node_id=row["node_id"],
+        title=sanitize_text(str(row["title"]), max_length=2048),
+        body=sanitize_optional_text(row["body"]),
+        state=str(row["state"]),
+        draft=bool(row["draft"]),
+        merged=bool(row["merged"]),
+        merged_at=row["merged_at"],
+        author_login=row["author_login"],
+        author_association=row["author_association"],
+        labels=_safe_json_str_list(row["labels_json"]),
+        head_ref=row["head_ref"],
+        base_ref=row["base_ref"],
+        closing_issue_numbers=_safe_json_int_list(row["closing_issue_numbers_json"]),
+        changed_files=int(row["changed_files"]) if row["changed_files"] is not None else None,
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        closed_at=row["closed_at"],
+        html_url=row["html_url"],
+        source_url=str(row["source_url"]),
+        observed_at=str(row["observed_at"]),
+        raw_json=str(row["raw_json"]),
+        fetched_at=str(row["fetched_at"]),
+    )
