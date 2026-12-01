@@ -12,6 +12,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from ripot.cli.annotate import annotate_command
 from ripot.config import get_settings
 from ripot.datasets.builder import build_dataset_from_sqlite
 from ripot.datasets.schema import ClassificationLabel
@@ -377,3 +378,6 @@ def fetch_gharchive_command(
     table.add_row("Output JSONL", summary.output_path)
 
     console.print(Panel(table, title="[bold]ripot dataset fetch-gharchive[/bold]", expand=False))
+
+
+dataset_app.command(name="annotate")(annotate_command)
