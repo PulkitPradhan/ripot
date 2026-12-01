@@ -5,6 +5,7 @@ from __future__ import annotations
 import typer
 
 from ripot import __version__
+from ripot.cli.collect import collect_command
 from ripot.cli.doctor import doctor_command
 
 app = typer.Typer(
@@ -35,6 +36,7 @@ def main(
 
 
 app.command(name="doctor")(doctor_command)
+app.command(name="collect")(collect_command)
 
 
 if __name__ == "__main__":
