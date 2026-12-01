@@ -1,0 +1,41 @@
+# Virtual environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+
+# Data & raw artifacts
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+
+# Databases, datasets & model weights
+*.sqlite
+*.sqlite3
+*.db
+*.jsonl
+*.parquet
+*.safetensors
+*.bin
+*.pt
+*.gguf
+
+# Training & experiment outputs
+outputs/
+checkpoints/
+mlruns/

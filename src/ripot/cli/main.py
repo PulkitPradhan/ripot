@@ -1,0 +1,41 @@
+"""Main Typer CLI entrypoint for ripot."""
+
+from __future__ import annotations
+
+import typer
+
+from ripot import __version__
+from ripot.cli.doctor import doctor_command
+
+app = typer.Typer(
+    name="ripot",
+    help="Evidence-grounded repository triage and verification CLI.",
+    no_args_is_help=True,
+)
+
+
+def _version_callback(show_version: bool) -> None:
+    if show_version:
+        typer.echo(f"ripot {__version__}")
+        raise typer.Exit()
+
+
+@app.callback()
+def main(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        "-V",
+        callback=_version_callback,
+        is_eager=True,
+        help="Show the ripot version and exit.",
+    ),
+) -> None:
+    """Evidence-grounded repository triage and verification pipeline."""
+
+
+app.command(name="doctor")(doctor_command)
+
+
+if __name__ == "__main__":
+    app()
