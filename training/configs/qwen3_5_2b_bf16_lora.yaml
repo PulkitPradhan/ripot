@@ -1,0 +1,30 @@
+experiment_name: qwen3_5_2b_bf16_lora_v1
+model_id: Qwen/Qwen3.5-2B
+# Pin model_revision and tokenizer_revision to exact HF commit SHAs before running real training.
+model_revision: main
+tokenizer_revision: main
+method: bf16_lora
+dtype: bfloat16
+quantization_bits: null
+lora_rank: 16
+lora_alpha: 32
+lora_dropout: 0.0
+target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+learning_rate: 0.0001
+epochs: 3
+batch_size: 1
+gradient_accumulation_steps: 8
+max_sequence_length: 2048
+gradient_checkpointing: true
+assistant_only_loss: true
+seed: 42
+dataset_path: data/processed/human_verified.jsonl
+allow_teacher_distilled: false
+output_dir: checkpoints/qwen3_5_2b_bf16_lora_v1
