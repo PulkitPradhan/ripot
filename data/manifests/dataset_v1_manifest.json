@@ -1,0 +1,51 @@
+{
+  "manifest_version": "1.0.0",
+  "schema_version": "1.0.0",
+  "created_at": "2026-12-02T00:06:34.567232+00:00",
+  "processed_file": "data/processed/candidates.jsonl",
+  "processed_sha256": "2483bef2408667e221aacdc6e5b3033bc364163b41e998d1ffc4fa9311b2688f",
+  "processed_size_bytes": 11592399,
+  "total_samples": 420,
+  "repositories": [
+    "Textualize/rich",
+    "astral-sh/ruff",
+    "encode/httpx",
+    "fastapi/fastapi",
+    "ggml-org/llama.cpp",
+    "huggingface/transformers",
+    "langchain-ai/langchain",
+    "pola-rs/polars",
+    "pydantic/pydantic",
+    "pydantic/pydantic-ai",
+    "pytorch/pytorch",
+    "vllm-project/vllm"
+  ],
+  "repo_families": [
+    "astral-sh",
+    "encode",
+    "fastapi",
+    "ggml-org",
+    "huggingface",
+    "langchain-ai",
+    "pola-rs",
+    "pydantic",
+    "pytorch",
+    "textualize",
+    "vllm-project"
+  ],
+  "counts_by_review_status": {
+    "weakly_labelled": 420
+  },
+  "counts_by_status": {
+    "ACTIONABLE": 173,
+    "ALREADY_FIXED": 92,
+    "CLAIMED": 15,
+    "EXISTING_FIX_PR": 99,
+    "NOT_ACTIONABLE": 41
+  },
+  "counts_by_issue_state": {
+    "closed": 118,
+    "open": 302
+  },
+  "mean_completeness_score": 0.9742
+}
