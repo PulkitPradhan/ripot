@@ -1,1 +1,50 @@
-"""Evaluation metrics for ripot."""
+"""Evaluation metrics and resource profiling exports."""
+
+from evaluation.metrics.classification import (
+    ALL_CLASSIFICATION_LABELS,
+    BootstrapConfidenceIntervals,
+    BootstrapInterval,
+    ErrorAttributionBreakdown,
+    EvaluationMetrics,
+    EvidenceCorrectnessMetrics,
+    PerClassMetrics,
+    PRRetrievalMetrics,
+    compute_abstention_metrics,
+    compute_bootstrap_confidence_intervals,
+    compute_evidence_correctness,
+    compute_false_actionable_recommendation_rate,
+    compute_label_f1,
+    compute_opportunity_recall,
+    compute_per_class_and_confusion,
+    compute_pr_retrieval_recall_at_k,
+    compute_precision_at_k,
+    compute_recommendation_precision,
+    compute_retrieval_vs_classification_failures,
+    evaluate_predictions,
+)
+from evaluation.metrics.hooks import ResourceMetrics, measure_inference_resources
+
+__all__ = [
+    "ALL_CLASSIFICATION_LABELS",
+    "BootstrapConfidenceIntervals",
+    "BootstrapInterval",
+    "ErrorAttributionBreakdown",
+    "EvaluationMetrics",
+    "EvidenceCorrectnessMetrics",
+    "PRRetrievalMetrics",
+    "PerClassMetrics",
+    "ResourceMetrics",
+    "compute_abstention_metrics",
+    "compute_bootstrap_confidence_intervals",
+    "compute_evidence_correctness",
+    "compute_false_actionable_recommendation_rate",
+    "compute_label_f1",
+    "compute_opportunity_recall",
+    "compute_per_class_and_confusion",
+    "compute_pr_retrieval_recall_at_k",
+    "compute_precision_at_k",
+    "compute_recommendation_precision",
+    "compute_retrieval_vs_classification_failures",
+    "evaluate_predictions",
+    "measure_inference_resources",
+]
