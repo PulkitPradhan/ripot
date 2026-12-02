@@ -31,6 +31,8 @@ from training.train import (
     write_experiment_metadata,
 )
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
 
 def _sample(idx: int) -> DatasetSample:
     repo = f"org{idx}/proj"
@@ -216,8 +218,8 @@ def test_train_cli_refuses_without_guards_and_runs_dry_run_on_cpu(
         main(["--config", str(config_path)])
 
     # --dry-run succeeds on CPU without GPU or authorization even before dataset exists.
+    abs_config = REPO_ROOT / "training/configs/qwen3_5_2b_bf16_lora.yaml"
     monkeypatch.chdir(tmp_path)
-    abs_config = Path("/home/erebusstride/ripot/training/configs/qwen3_5_2b_bf16_lora.yaml")
     exit_code = main(["--config", str(abs_config), "--dry-run"])
     assert exit_code == 0
     payload = json.loads(capsys.readouterr().out)
@@ -272,7 +274,7 @@ def test_checkpoint_dir_and_experiment_metadata_writer(tmp_path: Path) -> None:
 
 def test_train_script_subprocess_refusal_and_dry_run() -> None:
     """Invoking `python training/train.py` directly refuses by default and passes --dry-run."""
-    repo_root = Path("/home/erebusstride/ripot")
+    repo_root = REPO_ROOT
     config_rel = "training/configs/qwen3_5_2b_bf16_lora.yaml"
 
     refused = subprocess.run(
