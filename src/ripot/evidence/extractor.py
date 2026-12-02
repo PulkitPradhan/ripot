@@ -128,6 +128,12 @@ _ABANDON_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 
+BLOCKING_RESTRICTIONS = _BLOCKING_RESTRICTIONS
+NON_ACTIONABLE_LABELS = _NON_ACTIONABLE_LABELS
+NEEDS_INVESTIGATION_LABELS = _NEEDS_INVESTIGATION_LABELS
+CLAIM_RE = _CLAIM_RE
+ABANDON_CLAIM_RE = _ABANDON_CLAIM_RE
+
 
 def compute_repo_family(repo: RepositoryRecord | None, repo_full_name: str) -> str:
     """Derive leakage-grouping family from upstream parent owner or repo owner."""
