@@ -35,7 +35,7 @@ Evidence Extractor ──► Processed Dataset (DatasetSample JSONL)
 Weakly-Labelled / Unlabelled             Human-Verified (`ripot dataset annotate`)
 (candidates.jsonl)                       (human_verified.jsonl)
         │                                       │
-        └───────────► Leakage-Free Splits ◄─────┘
+        └───────────► Grouped Time Splits ◄─────┘
                       (train / val / test)
                             │
         ┌───────────────────┼───────────────────┐

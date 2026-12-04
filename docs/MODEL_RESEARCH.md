@@ -8,7 +8,7 @@ This document records verified hardware compatibility, model-selection decisions
 
 Verified against the target development workstation (see [ENVIRONMENT.md](ENVIRONMENT.md)) and upstream CUDA/PyTorch/Blackwell requirements:
 
-| Component | Verified Specification / Requirement | Notes |
+| Component | Target or requirement | Notes |
 | --- | --- | --- |
 | **Target GPU** | NVIDIA Blackwell (`sm_120`) | Compatibility target for optional training |
 | **Driver / CUDA** | CUDA-capable driver compatible with the selected wheel | Verify on the training host |
