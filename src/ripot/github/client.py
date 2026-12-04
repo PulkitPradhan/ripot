@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import urlencode, urljoin
+from urllib.parse import unquote, urlencode, urlsplit
 
 import httpx
 from pydantic import SecretStr
@@ -28,6 +28,9 @@ from ripot.storage.sqlite import CachedHTTPResponse, SQLiteStore
 logger = logging.getLogger(__name__)
 
 DEFAULT_BASE_URL = "https://api.github.com"
+_REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
+_MAX_REDIRECTS = 10
+_BEARER_VALUE = re.compile(r"[A-Za-z0-9._~+/-]+=*")
 _LINK_NEXT_RE = re.compile(r'<([^>]+)>\s*;\s*[^,]*\brel\s*=\s*"?next"?', re.IGNORECASE)
 _RATE_LIMIT_BODY_MARKERS = (
     "rate limit",
@@ -39,6 +42,10 @@ _RATE_LIMIT_BODY_MARKERS = (
 
 class GitHubClientError(Exception):
     """Base exception for GitHub client errors."""
+
+
+class UntrustedDestinationError(GitHubClientError):
+    """Raised before sending a request to an invalid or unapproved destination."""
 
 
 class ReadOnlyViolationError(GitHubClientError):
@@ -107,7 +114,7 @@ class PageResult:
 def resolve_github_token(
     settings: Settings | None = None,
     *,
-    use_gh_cli: bool = True,
+    use_gh_cli: bool | None = None,
 ) -> SecretStr | None:
     """Resolve a GitHub token from `Settings` first, with optional `gh auth token` fallback.
 
@@ -117,12 +124,13 @@ def resolve_github_token(
     if cfg.has_github_token and cfg.github_token is not None:
         return SecretStr(cfg.github_token.get_secret_value().strip())
 
-    if not use_gh_cli or shutil.which("gh") is None:
+    enabled = cfg.use_gh_cli if use_gh_cli is None else use_gh_cli
+    if not enabled or shutil.which("gh") is None:
         return None
 
     try:
         proc = subprocess.run(
-            ["gh", "auth", "token"],
+            ["gh", "auth", "token", "--hostname", "github.com"],
             capture_output=True,
             text=True,
             timeout=3.0,
@@ -135,7 +143,7 @@ def resolve_github_token(
         return None
 
     token = proc.stdout.strip()
-    return SecretStr(token) if token else None
+    return SecretStr(token) if _BEARER_VALUE.fullmatch(token) else None
 
 
 def parse_next_link(link_header: str | None) -> str | None:
@@ -232,8 +240,29 @@ class GitHubClient:
             msg = "max_attempts must be >= 1"
             raise ValueError(msg)
 
-        self._token = token
-        self._base_url = base_url.rstrip("/")
+        secret = token.get_secret_value().strip() if token is not None else ""
+        if secret and not _BEARER_VALUE.fullmatch(secret):
+            msg = "The configured GitHub token is not a valid bearer credential"
+            raise GitHubClientError(msg)
+        self._token = SecretStr(secret) if secret else None
+        self._api_base = self._parse_url(base_url)
+        if (
+            not self._api_base.is_absolute_url
+            or self._api_base.scheme != "https"
+            or self._api_base.query
+            or "?" in base_url
+            or self.redact_text(base_url) != base_url
+        ):
+            msg = "GitHub API base must be an HTTPS URL without credentials or a query"
+            raise UntrustedDestinationError(msg)
+        self._base_url = str(self._api_base).rstrip("/")
+        self._origin = (self._api_base.raw_host, self._api_base.port)
+        # GHES serves GraphQL beside its versioned REST prefix.
+        graphql_path = (
+            "/api/graphql" if self._api_base.path.rstrip("/") == "/api/v3" else "/graphql"
+        )
+        self._graphql_url = self._api_base.copy_with(path=graphql_path)
+        self._cache_partition = hashlib.sha256(secret.encode()).hexdigest() if secret else "public"
         self._cache_store = cache_store
         self._semaphore = asyncio.Semaphore(concurrency)
         self._rate_limit_lock = asyncio.Lock()
@@ -243,7 +272,6 @@ class GitHubClient:
         self._timeout_seconds = timeout_seconds
         self._sleep_fn = sleep_fn
         self._clock_fn = clock_fn
-        self._external_http_client = http_client
         self._http_client: httpx.AsyncClient | None = http_client
         self._owns_http_client = http_client is None
 
@@ -277,10 +305,8 @@ class GitHubClient:
     def _get_client(self) -> httpx.AsyncClient:
         if self._http_client is None:
             self._http_client = httpx.AsyncClient(
-                base_url=self._base_url,
                 timeout=self._timeout_seconds,
-                headers=self._build_default_headers(),
-                follow_redirects=True,
+                trust_env=False,
             )
             self._owns_http_client = True
         return self._http_client
@@ -291,13 +317,115 @@ class GitHubClient:
         val = self._token.get_secret_value().strip()
         return (val,) if val else ()
 
-    def _scrub(self, text: str) -> str:
+    def redact_text(self, text: str) -> str:
+        """Redact text using supported patterns and this client's runtime credential."""
         return scrub_secrets(text, self._secret_values())
 
-    def _resolve_url(self, path_or_url: str) -> str:
-        if path_or_url.startswith(("http://", "https://")):
-            return path_or_url
-        return urljoin(f"{self._base_url}/", path_or_url.lstrip("/"))
+    @staticmethod
+    def _parse_url(raw: str) -> httpx.URL:
+        msg = "Invalid GitHub API destination"
+        if (
+            not raw
+            or raw.startswith("//")
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+            or "\\" in raw
+            or "#" in raw
+        ):
+            raise UntrustedDestinationError(msg)
+        try:
+            parts = urlsplit(raw)
+            if (parts.scheme and not parts.netloc) or "@" in parts.netloc:
+                raise UntrustedDestinationError(msg)
+            if parts.netloc.endswith(":"):
+                raise UntrustedDestinationError(msg)
+            return httpx.URL(raw)
+        except (ValueError, httpx.InvalidURL):
+            raise UntrustedDestinationError(msg) from None
+
+    def _validate_origin(self, url: httpx.URL) -> None:
+        decoded = unquote(str(url))
+        if (
+            url.scheme != "https"
+            or (url.raw_host, url.port) != self._origin
+            or url.userinfo
+            or self.redact_text(decoded) != decoded
+        ):
+            msg = "GitHub request destination is outside the configured API boundary"
+            raise UntrustedDestinationError(msg)
+
+    def _resolve_url(self, path_or_url: str, *, relative_to: httpx.URL | None = None) -> str:
+        parsed = self._parse_url(path_or_url)
+        if parsed.is_absolute_url:
+            resolved = parsed
+        elif relative_to is not None:
+            resolved = relative_to.join(parsed)
+        else:
+            resolved = httpx.URL(f"{self._base_url}/").join(path_or_url.lstrip("/"))
+        self._validate_origin(resolved)
+        return str(resolved)
+
+    def _check_resource_path(self, url: httpx.URL, allowed_paths: tuple[str, ...]) -> None:
+        if allowed_paths:
+            path_bytes = url.raw_path.partition(b"?")[0]
+            base = self._api_base.raw_path.partition(b"?")[0].rstrip(b"/")
+            if path_bytes.lower() not in {
+                (base + path.encode("ascii")).lower() for path in allowed_paths
+            }:
+                msg = "GitHub request left the verified repository resource"
+                raise UntrustedDestinationError(msg)
+
+    def _next_url(self, response: httpx.Response, *, allowed_paths: tuple[str, ...]) -> str | None:
+        next_link = parse_next_link(response.headers.get("Link"))
+        if next_link is None:
+            return None
+        resolved = self._resolve_url(next_link, relative_to=response.request.url)
+        self._check_resource_path(httpx.URL(resolved), allowed_paths)
+        return resolved
+
+    async def _send_trusted(
+        self,
+        client: httpx.AsyncClient,
+        method: str,
+        url: str,
+        *,
+        headers: httpx.Headers,
+        params: Mapping[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        allowed_paths: tuple[str, ...] = (),
+    ) -> httpx.Response:
+        for _ in range(_MAX_REDIRECTS + 1):
+            # Build directly so an injected client's auth, host, params or cookies
+            # cannot replace request-level defaults. The transport is trusted code.
+            request = httpx.Request(
+                method, url, headers=headers, params=params or None, json=json_body
+            )
+            self._validate_origin(request.url)
+            self._check_resource_path(request.url, allowed_paths)
+            if method == "POST" and request.url != self._graphql_url:
+                msg = "GraphQL POST destination differs from the configured GraphQL endpoint"
+                raise UntrustedDestinationError(msg)
+            response = await client.send(request, auth=None, follow_redirects=False)
+            if response.status_code not in _REDIRECT_CODES:
+                return response
+            location = response.headers.get("Location")
+            if location is None or (method == "POST" and response.status_code not in {307, 308}):
+                msg = "Unsupported GitHub API redirect"
+                raise UntrustedDestinationError(msg)
+            url = self._resolve_url(location, relative_to=request.url)
+            params = None
+
+        msg = "GitHub API redirect limit exceeded"
+        raise UntrustedDestinationError(msg)
+
+    def _safe_validator(self, value: str | None) -> str | None:
+        # Redacting a validator would create a different value and break revalidation.
+        return value if value is not None and self.redact_text(value) == value else None
+
+    @staticmethod
+    def _response_error(status: int) -> str:
+        if status == 401:
+            return "GitHub rejected the credential; check the configured token"
+        return "The request failed"
 
     def _update_rate_limit(self, headers: httpx.Headers) -> None:
         limit = _parse_int_header(headers, "X-RateLimit-Limit")
@@ -351,10 +479,7 @@ class GitHubClient:
         async def _attempt() -> httpx.Response:
             async with self._semaphore:
                 client = self._get_client()
-                try:
-                    response = await send_once(client)
-                except httpx.TransportError as exc:
-                    raise httpx.TransportError(self._scrub(str(exc))) from exc
+                response = await send_once(client)
 
             self._update_rate_limit(response.headers)
             now = self._clock_fn()
@@ -366,7 +491,7 @@ class GitHubClient:
                 if wait_hint is None and reset_at is not None:
                     wait_hint = max(0.0, float(reset_at) - now) + 0.5
                 raise _RetryableGitHubError(
-                    self._scrub(response.text[:300]),
+                    self._response_error(response.status_code),
                     status_code=response.status_code,
                     url=clean_url,
                     wait_hint_seconds=wait_hint,
@@ -376,7 +501,7 @@ class GitHubClient:
             if response.status_code in {500, 502, 503, 504}:
                 retry_after = _parse_retry_after(response.headers, now)
                 raise _RetryableGitHubError(
-                    self._scrub(response.text[:300]),
+                    self._response_error(response.status_code),
                     status_code=response.status_code,
                     url=clean_url,
                     wait_hint_seconds=retry_after,
@@ -400,8 +525,8 @@ class GitHubClient:
             if exc.is_rate_limit:
                 raise GitHubRateLimitError(status, clean_url, str(exc)) from exc
             raise GitHubAPIError(status, clean_url, str(exc)) from exc
-        except httpx.TransportError as exc:
-            raise GitHubAPIError(0, clean_url, self._scrub(str(exc))) from exc
+        except httpx.RequestError:
+            raise GitHubAPIError(0, clean_url, "GitHub transport failed") from None
 
         raise GitHubAPIError(0, clean_url, "Unexpected retry termination")  # pragma: no cover
 
@@ -413,23 +538,37 @@ class GitHubClient:
         params: Mapping[str, Any] | None = None,
         headers: Mapping[str, str] | None = None,
         use_cache: bool = True,
+        allowed_paths: tuple[str, ...] = (),
     ) -> FetchResult:
         """Execute a strictly read-only ``GET`` request with conditional caching."""
         if method.upper() != "GET":
-            msg = f"Read-only GitHubClient only permits GET requests, got {method.upper()!r}"
+            msg = "Read-only GitHubClient only permits GET requests"
             raise ReadOnlyViolationError(msg)
 
         resolved_url = self._resolve_url(path_or_url)
-        clean_url = self._scrub(resolved_url)
-        cache_key = build_cache_key("GET", resolved_url, params)
+        clean_url = self.redact_text(resolved_url)
+        custom_headers = httpx.Headers(headers)
+        blocked = {
+            "Authorization",
+            "Proxy-Authorization",
+            "Host",
+            "Cookie",
+            "X-HTTP-Method",
+            "X-HTTP-Method-Override",
+            "X-Method-Override",
+        }
+        if any(name in custom_headers for name in blocked):
+            msg = "GitHub requests do not accept credential, host, or method override headers"
+            raise UntrustedDestinationError(msg)
 
+        req_headers = httpx.Headers(self._build_default_headers())
+        req_headers.update(custom_headers)
+        cache_namespace = f"GET:{self._cache_partition}:{req_headers['Accept']}:{allowed_paths!r}"
+        cache_key = build_cache_key(cache_namespace, resolved_url, params)
         cached: CachedHTTPResponse | None = None
         if use_cache and self._cache_store is not None:
             cached = self._cache_store.get_http_cache(cache_key)
 
-        req_headers = self._build_default_headers()
-        if headers:
-            req_headers.update(headers)
         if cached is not None:
             if cached.etag:
                 req_headers["If-None-Match"] = cached.etag
@@ -437,7 +576,14 @@ class GitHubClient:
                 req_headers["If-Modified-Since"] = cached.last_modified
 
         async def _send(client: httpx.AsyncClient) -> httpx.Response:
-            return await client.get(resolved_url, params=params, headers=req_headers)
+            return await self._send_trusted(
+                client,
+                "GET",
+                resolved_url,
+                params=params,
+                headers=req_headers,
+                allowed_paths=allowed_paths,
+            )
 
         response = await self._send_with_retries(
             _send,
@@ -445,15 +591,20 @@ class GitHubClient:
             respect_rate_limit_before_send=(cached is None),
         )
         fetched_at = utc_now_iso()
-        next_url = parse_next_link(response.headers.get("Link"))
+        next_url = self._next_url(response, allowed_paths=allowed_paths)
 
         if response.status_code == 304 and cached is not None:
-            effective_next_url = next_url or cached.next_url
+            effective_next_url = next_url
+            if effective_next_url is None and cached.next_url is not None:
+                effective_next_url = self._resolve_url(
+                    cached.next_url, relative_to=response.request.url
+                )
+                self._check_resource_path(httpx.URL(effective_next_url), allowed_paths)
             if self._cache_store is not None:
                 self._cache_store.touch_http_cache(
                     cache_key,
-                    etag=response.headers.get("ETag"),
-                    last_modified=response.headers.get("Last-Modified"),
+                    etag=self._safe_validator(response.headers.get("ETag")),
+                    last_modified=self._safe_validator(response.headers.get("Last-Modified")),
                     fetched_at=fetched_at,
                     next_url=next_url,
                 )
@@ -471,32 +622,28 @@ class GitHubClient:
             raise GitHubNotFoundError(
                 response.status_code,
                 clean_url,
-                self._scrub(response.text[:300]),
+                self._response_error(response.status_code),
             )
 
-        if response.status_code >= 400:
+        if not response.is_success:
             raise GitHubAPIError(
                 response.status_code,
                 clean_url,
-                self._scrub(response.text[:300]),
+                self._response_error(response.status_code),
             )
 
         body_text = response.text
         try:
             parsed = response.json()
-        except ValueError as exc:
-            raise GitHubAPIError(
-                response.status_code,
-                clean_url,
-                f"Invalid JSON response: {exc}",
-            ) from exc
+        except ValueError:
+            raise GitHubAPIError(response.status_code, clean_url, "Invalid JSON response") from None
 
         if use_cache and self._cache_store is not None:
             self._cache_store.put_http_cache(
                 cache_key=cache_key,
                 url=clean_url,
-                etag=response.headers.get("ETag"),
-                last_modified=response.headers.get("Last-Modified"),
+                etag=self._safe_validator(response.headers.get("ETag")),
+                last_modified=self._safe_validator(response.headers.get("Last-Modified")),
                 status_code=response.status_code,
                 body_json=body_text,
                 fetched_at=fetched_at,
@@ -519,6 +666,7 @@ class GitHubClient:
         params: Mapping[str, Any] | None = None,
         headers: Mapping[str, str] | None = None,
         use_cache: bool = True,
+        allowed_paths: tuple[str, ...] = (),
     ) -> FetchResult:
         """Issue a read-only ``GET`` request and return `FetchResult`."""
         return await self.request(
@@ -527,6 +675,7 @@ class GitHubClient:
             params=params,
             headers=headers,
             use_cache=use_cache,
+            allowed_paths=allowed_paths,
         )
 
     async def paginate_get(
@@ -538,6 +687,7 @@ class GitHubClient:
         start_page: int = 1,
         max_pages: int | None = None,
         use_cache: bool = True,
+        allowed_paths: tuple[str, ...] = (),
     ) -> AsyncIterator[PageResult]:
         """Iterate paginated GitHub REST list endpoints following `Link: rel=\"next\"`."""
         current_url = path_or_url
@@ -554,6 +704,7 @@ class GitHubClient:
                 params=req_params,
                 headers=headers,
                 use_cache=use_cache,
+                allowed_paths=allowed_paths,
             )
             items = result.data if isinstance(result.data, list) else []
             yield PageResult(
@@ -578,40 +729,49 @@ class GitHubClient:
         self,
         payload: Mapping[str, Any],
     ) -> dict[str, Any]:
-        """Internal GraphQL POST helper; callers must use `GitHubGraphQLClient`."""
-        graphql_url = self._resolve_url("/graphql")
-        clean_url = self._scrub(graphql_url)
-        headers = self._build_default_headers()
+        """Send a validated query to the configured GraphQL endpoint only."""
+        from ripot.github.graphql import GraphQLReadOnlyError, validate_readonly_graphql
+
+        document = payload.get("query")
+        if not isinstance(document, str):
+            msg = "GraphQL document must be a query string"
+            raise GraphQLReadOnlyError(msg)
+        validate_readonly_graphql(document)
+        graphql_url = str(self._graphql_url)
 
         async def _send(client: httpx.AsyncClient) -> httpx.Response:
-            return await client.post(graphql_url, json=dict(payload), headers=headers)
+            return await self._send_trusted(
+                client,
+                "POST",
+                graphql_url,
+                headers=httpx.Headers(self._build_default_headers()),
+                json_body=dict(payload),
+            )
 
-        response = await self._send_with_retries(_send, clean_url=clean_url)
+        response = await self._send_with_retries(_send, clean_url=graphql_url)
         if response.status_code in {404, 410}:
             raise GitHubNotFoundError(
                 response.status_code,
-                clean_url,
-                self._scrub(response.text[:300]),
+                graphql_url,
+                self._response_error(response.status_code),
             )
-        if response.status_code >= 400:
+        if not response.is_success:
             raise GitHubAPIError(
                 response.status_code,
-                clean_url,
-                self._scrub(response.text[:300]),
+                graphql_url,
+                self._response_error(response.status_code),
             )
 
         try:
             data = response.json()
-        except ValueError as exc:
+        except ValueError:
             raise GitHubAPIError(
-                response.status_code,
-                clean_url,
-                f"Invalid JSON GraphQL response: {exc}",
-            ) from exc
+                response.status_code, graphql_url, "Invalid JSON GraphQL response"
+            ) from None
         if not isinstance(data, dict):
             raise GitHubAPIError(
                 response.status_code,
-                clean_url,
+                graphql_url,
                 "Expected JSON object in GraphQL response",
             )
         return data

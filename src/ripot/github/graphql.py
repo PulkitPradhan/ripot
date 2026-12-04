@@ -38,6 +38,8 @@ _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 CLOSING_ISSUE_PRS_QUERY = """
 query RepoPullRequestClosingRefs($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
+    nameWithOwner
+    visibility
     pullRequests(first: 50, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo {
         hasNextPage
@@ -59,6 +61,7 @@ query RepoPullRequestClosingRefs($owner: String!, $name: String!, $cursor: Strin
         }
         authorAssociation
         headRefName
+        headRepository { visibility }
         baseRefName
         changedFiles
         createdAt
@@ -72,6 +75,7 @@ query RepoPullRequestClosingRefs($owner: String!, $name: String!, $cursor: Strin
         closingIssuesReferences(first: 25) {
           nodes {
             number
+            repository { nameWithOwner visibility }
           }
         }
       }
@@ -215,7 +219,11 @@ class GitHubGraphQLClient:
         if isinstance(raw_errors, list) and raw_errors:
             errors = [err for err in raw_errors if isinstance(err, dict)]
             if not body.get("data"):
-                raise GraphQLResponseError(errors)
+                safe_errors = [
+                    {"message": self._client.redact_text(str(err.get("message", "Unknown error")))}
+                    for err in errors
+                ]
+                raise GraphQLResponseError(safe_errors)
         data = body.get("data")
         return data if isinstance(data, dict) else {}
 
