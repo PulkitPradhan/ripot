@@ -42,8 +42,9 @@ Keep credentials and generated data out of Git. Review the evidence with
 Use anonymous REST for public repositories when its rate limit is sufficient.
 For higher limits or optional GraphQL enrichment, set a dedicated
 `RIPOT_GITHUB_TOKEN` through your environment or an ignored `.env` file.
-`GITHUB_TOKEN` is accepted for compatibility. GitHub CLI credential fallback
-requires explicit opt-in.
+`GITHUB_TOKEN` is accepted for compatibility. Enable GitHub CLI credential
+fallback only when intended, with `ripot collect --use-gh-cli` or
+`RIPOT_USE_GH_CLI=true`.
 
 Use a fine-grained token restricted to the necessary repositories and read access.
 Public-resource access is included in fine-grained tokens. Where repository
