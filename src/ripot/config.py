@@ -19,12 +19,17 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
+    use_gh_cli: bool = Field(
+        default=False,
+        description="Explicit opt-in to reuse the GitHub CLI token.",
+    )
     github_token: SecretStr | None = Field(
         default=None,
-        validation_alias=AliasChoices("GITHUB_TOKEN", "RIPOT_GITHUB_TOKEN"),
-        description="Optional GitHub API token (never logged or printed).",
+        validation_alias=AliasChoices("RIPOT_GITHUB_TOKEN", "GITHUB_TOKEN"),
+        description="Optional dedicated GitHub API token (never logged or printed).",
     )
     db_path: Path = Field(
         default=Path("data/raw/ripot.sqlite3"),

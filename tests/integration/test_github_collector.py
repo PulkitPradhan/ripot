@@ -11,7 +11,7 @@ import pytest
 import respx
 from pydantic import SecretStr
 
-from ripot.github.client import GitHubAPIError, GitHubClient
+from ripot.github.client import GitHubAPIError, GitHubClient, GitHubClientError
 from ripot.github.collector import GitHubCollector, parse_repo_slug
 from ripot.storage.sqlite import SQLiteStore
 
@@ -39,6 +39,8 @@ async def test_collector_pagination_pr_filtering_missing_evidence_and_idempotenc
 
     repo_payload = {
         "full_name": "acme/widget",
+        "private": False,
+        "id": 2323,
         "name": "widget",
         "owner": {"login": "acme"},
         "default_branch": "main",
@@ -164,7 +166,7 @@ async def test_collector_pagination_pr_filtering_missing_evidence_and_idempotenc
         "author_association": "MEMBER",
         "labels": [{"name": "fix"}],
         "head": {"ref": "fix-startup"},
-        "base": {"ref": "main"},
+        "base": {"ref": "main", "repo": {"full_name": "acme/widget", "private": False}},
         "changed_files": 3,
         "created_at": "2026-01-01T02:00:00Z",
         "updated_at": "2026-01-02T00:00:00Z",
@@ -173,13 +175,9 @@ async def test_collector_pagination_pr_filtering_missing_evidence_and_idempotenc
     }
 
     with respx.mock(assert_all_called=False) as mock_router:
-        # Repo endpoint returns ETag so second run gets 304
-        def repo_handler(request: httpx.Request) -> httpx.Response:
-            if request.headers.get("If-None-Match") == '"repo-v1"':
-                return httpx.Response(304, headers={"ETag": '"repo-v1"'})
-            return httpx.Response(200, json=repo_payload, headers={"ETag": '"repo-v1"'})
-
-        mock_router.get("https://api.github.com/repos/acme/widget").mock(side_effect=repo_handler)
+        mock_router.get("https://api.github.com/repos/acme/widget").mock(
+            return_value=httpx.Response(200, json=repo_payload)
+        )
         # CONTRIBUTING.md -> 404, .github/CONTRIBUTING.md -> 200
         mock_router.get("https://api.github.com/repos/acme/widget/contents/CONTRIBUTING.md").mock(
             return_value=httpx.Response(404)
@@ -206,17 +204,22 @@ async def test_collector_pagination_pr_filtering_missing_evidence_and_idempotenc
                 200,
                 json=page1_items,
                 headers={
-                    "Link": '<https://api.github.com/repos/acme/widget/issues?page=2>; rel="next"'
+                    "Link": '<https://api.github.com/repositories/2323/issues?page=2>; rel="next"'
                 },
             )
         )
-        mock_router.get("https://api.github.com/repos/acme/widget/issues?page=2").mock(
+        mock_router.get("https://api.github.com/repositories/2323/issues?page=2").mock(
             return_value=httpx.Response(200, json=page2_items)
         )
 
         # Issue #1 comments & timeline
+        def comment_handler(request: httpx.Request) -> httpx.Response:
+            if request.headers.get("If-None-Match") == '"comments-v1"':
+                return httpx.Response(304)
+            return httpx.Response(200, json=issue1_comments, headers={"ETag": '"comments-v1"'})
+
         mock_router.get("https://api.github.com/repos/acme/widget/issues/1/comments").mock(
-            return_value=httpx.Response(200, json=issue1_comments)
+            side_effect=comment_handler
         )
         mock_router.get("https://api.github.com/repos/acme/widget/issues/1/timeline").mock(
             return_value=httpx.Response(200, json=issue1_timeline)
@@ -230,12 +233,15 @@ async def test_collector_pagination_pr_filtering_missing_evidence_and_idempotenc
             return_value=httpx.Response(410, text="Gone")
         )
 
-        # PR #55 (200) and cross-repo PR #99 (404)
+        # The valid PR stays available, but the external private issue is discarded.
         mock_router.get("https://api.github.com/repos/acme/widget/pulls/55").mock(
             return_value=httpx.Response(200, json=pr55_payload)
         )
-        mock_router.get("https://api.github.com/repos/other/fork/pulls/99").mock(
-            return_value=httpx.Response(404, text="Not Found")
+        mock_router.get("https://api.github.com/repos/other/fork").mock(
+            return_value=httpx.Response(200, json={"full_name": "other/fork", "private": True})
+        )
+        private_pr = mock_router.get("https://api.github.com/repos/other/fork/pulls/99").mock(
+            return_value=httpx.Response(200, json={"body": "SYNTHETIC PRIVATE PR"})
         )
 
         with SQLiteStore(db_path) as store:
@@ -250,12 +256,13 @@ async def test_collector_pagination_pr_filtering_missing_evidence_and_idempotenc
                 assert summary1.issues_saved == 2
                 assert summary1.prs_skipped_from_issues_endpoint == 1
                 assert summary1.comments_saved == 1
-                assert summary1.timeline_events_saved == 3
+                assert summary1.timeline_events_saved == 2
                 assert summary1.related_prs_saved == 1
-                # Issue #2 timeline 410 + cross-repo PR #99 404 = 2 handled errors
+                assert not private_pr.called
+                # Issue #2 timeline 410 and one restricted cross-reference.
                 assert summary1.errors_handled == 2
 
-                # Re-run collection (idempotent deduplication + ETag 304 cache hit on repo)
+                # Re-run collection (idempotent deduplication + ETag 304 cache hit on comments)
                 summary2 = await collector.collect_repository(
                     "acme/widget", limit=5, state="all", resume=False
                 )
@@ -265,7 +272,7 @@ async def test_collector_pagination_pr_filtering_missing_evidence_and_idempotenc
             assert store.count_rows("repositories") == 1
             assert store.count_rows("issues") == 2
             assert store.count_rows("issue_comments") == 1
-            assert store.count_rows("timeline_events") == 3
+            assert store.count_rows("timeline_events") == 2
             assert store.count_rows("pull_requests") == 1
 
             exported = store.export_jsonl(jsonl_path, repo_full_name="acme/widget")
@@ -296,6 +303,7 @@ async def test_collector_resumable_runs_and_missing_contributing(tmp_path: Path)
     db_path = tmp_path / "resume.sqlite3"
     repo_payload = {
         "full_name": "acme/resume-repo",
+        "private": False,
         "name": "resume-repo",
         "owner": {"login": "acme"},
         "default_branch": "main",
@@ -401,6 +409,7 @@ async def test_collector_optional_graphql_closing_issues(tmp_path: Path) -> None
                 200,
                 json={
                     "full_name": "acme/gql",
+                    "private": False,
                     "name": "gql",
                     "owner": {"login": "acme"},
                 },
@@ -428,6 +437,8 @@ async def test_collector_optional_graphql_closing_issues(tmp_path: Path) -> None
                 json={
                     "data": {
                         "repository": {
+                            "nameWithOwner": "acme/gql",
+                            "visibility": "PUBLIC",
                             "pullRequests": {
                                 "pageInfo": {"hasNextPage": False, "endCursor": None},
                                 "nodes": [
@@ -451,10 +462,27 @@ async def test_collector_optional_graphql_closing_issues(tmp_path: Path) -> None
                                         "updatedAt": "2026-01-05T00:00:00Z",
                                         "closedAt": "2026-01-05T00:00:00Z",
                                         "labels": {"nodes": [{"name": "bugfix"}]},
-                                        "closingIssuesReferences": {"nodes": [{"number": 7}]},
+                                        "closingIssuesReferences": {
+                                            "nodes": [
+                                                {
+                                                    "number": 7,
+                                                    "repository": {
+                                                        "nameWithOwner": "acme/gql",
+                                                        "visibility": "PUBLIC",
+                                                    },
+                                                },
+                                                {
+                                                    "number": 123,
+                                                    "repository": {
+                                                        "nameWithOwner": "other/restricted",
+                                                        "visibility": "PRIVATE",
+                                                    },
+                                                },
+                                            ]
+                                        },
                                     }
                                 ],
-                            }
+                            },
                         }
                     }
                 },
@@ -517,7 +545,12 @@ async def test_collector_resume_preserves_per_page_and_recovers_timeline_prs(
         mock_router.get("https://api.github.com/repos/acme/big").mock(
             return_value=httpx.Response(
                 200,
-                json={"full_name": "acme/big", "name": "big", "owner": {"login": "acme"}},
+                json={
+                    "full_name": "acme/big",
+                    "private": False,
+                    "name": "big",
+                    "owner": {"login": "acme"},
+                },
             )
         )
         for cpath in ("CONTRIBUTING.md", ".github/CONTRIBUTING.md", "docs/CONTRIBUTING.md"):
@@ -567,6 +600,7 @@ async def test_collector_resume_preserves_per_page_and_recovers_timeline_prs(
                 json={
                     "id": 5000,
                     "number": 500,
+                    "base": {"repo": {"full_name": "acme/big", "private": False}},
                     "title": "Fix #1",
                     "state": "closed",
                     "merged": True,
@@ -611,25 +645,26 @@ async def test_collector_renamed_repo_updates_summary_and_export(tmp_path: Path)
                 200,
                 json={
                     "full_name": "new-org/new-name",
+                    "private": False,
                     "name": "new-name",
                     "owner": {"login": "new-org"},
                 },
             )
         )
         for cpath in ("CONTRIBUTING.md", ".github/CONTRIBUTING.md", "docs/CONTRIBUTING.md"):
-            mock_router.get(f"https://api.github.com/repos/old-org/old-name/contents/{cpath}").mock(
+            mock_router.get(f"https://api.github.com/repos/new-org/new-name/contents/{cpath}").mock(
                 return_value=httpx.Response(404)
             )
-        mock_router.get("https://api.github.com/repos/old-org/old-name/issues").mock(
+        mock_router.get("https://api.github.com/repos/new-org/new-name/issues").mock(
             return_value=httpx.Response(
                 200,
                 json=[{"id": 1, "number": 1, "title": "Moved repo issue", "state": "open"}],
             )
         )
-        mock_router.get("https://api.github.com/repos/old-org/old-name/issues/1/comments").mock(
+        mock_router.get("https://api.github.com/repos/new-org/new-name/issues/1/comments").mock(
             return_value=httpx.Response(200, json=[])
         )
-        mock_router.get("https://api.github.com/repos/old-org/old-name/issues/1/timeline").mock(
+        mock_router.get("https://api.github.com/repos/new-org/new-name/issues/1/timeline").mock(
             return_value=httpx.Response(200, json=[])
         )
 
@@ -648,3 +683,23 @@ async def test_collector_renamed_repo_updates_summary_and_export(tmp_path: Path)
 
             exported = store.export_jsonl(export_path, repo_full_name=summary.repo)
             assert exported == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "visibility", [{"private": True}, {"private": False, "visibility": "internal"}, {}]
+)
+async def test_nonpublic_repo_cannot_create_collection_records(
+    tmp_path: Path, visibility: dict[str, object]
+) -> None:
+    with respx.mock(assert_all_called=True) as mock_router:
+        mock_router.get("https://api.github.com/repos/acme/unavailable").mock(
+            return_value=httpx.Response(200, json={"full_name": "acme/unavailable", **visibility})
+        )
+        with SQLiteStore(tmp_path / "public.sqlite3") as store:
+            async with GitHubClient(cache_store=store) as client:
+                collector = GitHubCollector(client=client, store=store)
+                with pytest.raises(GitHubClientError, match="public repositories"):
+                    await collector.collect_repository("acme/unavailable")
+            for table in ("repositories", "issues", "collection_runs", "http_cache"):
+                assert store.count_rows(table) == 0

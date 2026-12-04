@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ripot.github.client import (
+    FetchResult,
     GitHubAPIError,
     GitHubClient,
     GitHubClientError,
@@ -45,13 +46,48 @@ def parse_repo_slug(repo: str) -> tuple[str, str]:
     """Validate and split an ``OWNER/REPO`` slug into ``(owner, repo_name)``."""
     trimmed = repo.strip()
     if not _REPO_SLUG_RE.match(trimmed):
-        msg = f"Invalid repository slug {repo!r}; expected OWNER/REPO format"
+        msg = "Invalid repository slug; expected OWNER/REPO format"
         raise ValueError(msg)
     owner, name = trimmed.split("/", 1)
     if owner in {".", ".."} or name in {".", ".."} or ".." in owner or ".." in name:
-        msg = f"Invalid repository slug {repo!r}; path traversal segments are not allowed"
+        msg = "Invalid repository slug; path traversal segments are not allowed"
         raise ValueError(msg)
     return owner, name
+
+
+class PublicRepositoryRequired(GitHubClientError):
+    """The API did not confirm that a repository is public."""
+
+
+def _is_public(data: object) -> bool:
+    return (
+        isinstance(data, dict)
+        and data.get("private") is False
+        and data.get("visibility", "public") == "public"
+    )
+
+
+def _explicitly_restricted_reference(event: dict[str, Any]) -> bool:
+    source = event.get("source")
+    issue = source.get("issue") if isinstance(source, dict) else event.get("subject")
+    repository = issue.get("repository") if isinstance(issue, dict) else None
+    if not isinstance(repository, dict):
+        return False
+    return bool(
+        repository.get("private") is True or repository.get("visibility", "public") != "public"
+    )
+
+
+@dataclass(frozen=True)
+class _RepositoryScope:
+    slug: str
+    repository_id: int | None
+
+    def paths(self, resource: str) -> tuple[str, ...]:
+        canonical = f"/repos/{self.slug}/{resource}"
+        if self.repository_id is None:
+            return (canonical,)
+        return canonical, f"/repositories/{self.repository_id}/{resource}"
 
 
 @dataclass
@@ -82,14 +118,43 @@ class GitHubCollector:
         self._include_graphql = include_graphql
         self._semaphore = asyncio.Semaphore(concurrency)
 
+    async def _public_repository(self, slug: str) -> tuple[_RepositoryScope, FetchResult]:
+        owner, name = parse_repo_slug(slug)
+        result = await self._client.get_json(f"/repos/{owner}/{name}", use_cache=False)
+        if not _is_public(result.data):
+            msg = "Collection is limited to confirmed public repositories"
+            raise PublicRepositoryRequired(msg)
+        full_name = result.data.get("full_name")
+        if not isinstance(full_name, str):
+            msg = "GitHub did not provide a canonical public repository name"
+            raise PublicRepositoryRequired(msg)
+        scope_owner, scope_name = parse_repo_slug(full_name)
+        candidate_id = result.data.get("id")
+        repo_id = candidate_id if type(candidate_id) is int and candidate_id > 0 else None
+        return _RepositoryScope(f"{scope_owner}/{scope_name}", repo_id), result
+
+    async def _scope_or_none(self, slug: str) -> _RepositoryScope | None:
+        try:
+            scope, _ = await self._public_repository(slug)
+        except (GitHubNotFoundError, PublicRepositoryRequired, ValueError):
+            return None
+        except GitHubAPIError as exc:
+            if exc.status_code == 403:
+                return None
+            raise
+        # External references can identify a stale name. Verify the canonical name
+        # before associating issue/PR numbers with it.
+        return scope if scope.slug.lower() == slug.lower() else None
+
     async def _fetch_contributing(
-        self, owner: str, name: str
+        self, scope: _RepositoryScope
     ) -> tuple[str | None, str | None, int]:
-        """Try common contributing guideline paths, handling 404/410/403 gracefully."""
+        """Try common contributing guideline paths, handling missing paths gracefully."""
         errors = 0
         for path in _CONTRIBUTING_CANDIDATES:
             try:
-                res = await self._client.get_json(f"/repos/{owner}/{name}/contents/{path}")
+                paths = scope.paths(f"contents/{path}")
+                res = await self._client.get_json(paths[0], allowed_paths=paths, use_cache=False)
             except GitHubNotFoundError:
                 continue
             except GitHubAPIError as exc:
@@ -115,27 +180,27 @@ class GitHubCollector:
                     decoded = raw_content
             if decoded is not None:
                 url = str(res.data.get("html_url") or res.url)
-                return sanitize_text(decoded), url, errors
+                return sanitize_text(self._client.redact_text(decoded)), url, errors
         return None, None, errors
 
     async def _enrich_issue(
         self,
         *,
-        owner: str,
-        name: str,
-        repo_slug: str,
+        scope: _RepositoryScope,
+        reference_scopes: dict[str, asyncio.Task[_RepositoryScope | None]],
         issue: IssueRecord,
     ) -> _IssueEnrichmentResult:
         """Fetch comments and timeline events for a single issue under semaphore."""
         result = _IssueEnrichmentResult(discovered_prs=[])
         assert result.discovered_prs is not None
 
+        repo_slug = scope.slug
         async with self._semaphore:
             # 1. Fetch issue comments
             try:
+                comment_paths = scope.paths(f"issues/{issue.issue_number}/comments")
                 async for page in self._client.paginate_get(
-                    f"/repos/{owner}/{name}/issues/{issue.issue_number}/comments",
-                    params={"per_page": 100},
+                    comment_paths[0], params={"per_page": 100}, allowed_paths=comment_paths
                 ):
                     for raw_comment in page.items:
                         comment_rec = parse_comment(
@@ -159,9 +224,12 @@ class GitHubCollector:
             timeline_status: TimelineStatus = "ok"
             events: list[TimelineEventRecord] = []
             try:
+                timeline_paths = scope.paths(f"issues/{issue.issue_number}/timeline")
                 async for page in self._client.paginate_get(
-                    f"/repos/{owner}/{name}/issues/{issue.issue_number}/timeline",
+                    timeline_paths[0],
                     params={"per_page": 100},
+                    allowed_paths=timeline_paths,
+                    use_cache=False,
                 ):
                     for raw_event in page.items:
                         ev = parse_timeline_event(
@@ -171,6 +239,20 @@ class GitHubCollector:
                             source_url=page.url,
                             fetched_at=page.fetched_at,
                         )
+                        external = ev.source_repo
+                        if _explicitly_restricted_reference(raw_event) or (
+                            external is None and {"source", "subject"} & raw_event.keys()
+                        ):
+                            result.errors_handled += 1
+                            continue
+                        if external and external.lower() != scope.slug.lower():
+                            task = reference_scopes.get(external.lower())
+                            if task is None:
+                                task = asyncio.create_task(self._scope_or_none(external))
+                                reference_scopes[external.lower()] = task
+                            if await task is None:
+                                result.errors_handled += 1
+                                continue
                         events.append(ev)
             except GitHubNotFoundError:
                 timeline_status = "missing"
@@ -199,19 +281,15 @@ class GitHubCollector:
     async def _fetch_pr_detail(
         self,
         *,
-        pr_repo: str,
+        scope: _RepositoryScope,
         pr_number: int,
         linked_issue_numbers: list[int],
     ) -> tuple[bool, int]:
         """Fetch and persist a single PR, returning ``(saved, errors_handled)``."""
-        try:
-            pr_owner, pr_name = parse_repo_slug(pr_repo)
-        except ValueError:
-            return False, 1
-
         async with self._semaphore:
+            paths = scope.paths(f"pulls/{pr_number}")
             try:
-                res = await self._client.get_json(f"/repos/{pr_owner}/{pr_name}/pulls/{pr_number}")
+                res = await self._client.get_json(paths[0], use_cache=False, allowed_paths=paths)
             except GitHubNotFoundError:
                 return False, 1
             except GitHubAPIError as exc:
@@ -222,9 +300,22 @@ class GitHubCollector:
         if not isinstance(res.data, dict):
             return False, 1
 
+        base = res.data.get("base")
+        base_repo = base.get("repo") if isinstance(base, dict) else None
+        if (
+            not isinstance(base_repo, dict)
+            or not _is_public(base_repo)
+            or str(base_repo.get("full_name")).lower() != scope.slug.lower()
+        ):
+            return False, 1
+
+        head = res.data.get("head")
+        if not isinstance(head, dict) or not _is_public(head.get("repo")):
+            res.data.pop("head", None)
+
         pr_record = parse_pull_request(
             res.data,
-            repo_full_name=pr_repo,
+            repo_full_name=scope.slug,
             source_url=res.url,
             fetched_at=res.fetched_at,
             closing_issue_numbers=linked_issue_numbers,
@@ -255,7 +346,12 @@ class GitHubCollector:
                 max_pages=5,
             ):
                 repo_node = data.get("repository")
-                if not isinstance(repo_node, dict):
+                if (
+                    not isinstance(repo_node, dict)
+                    or repo_node.get("visibility") != "PUBLIC"
+                    or str(repo_node.get("nameWithOwner")).lower() != repo_slug.lower()
+                ):
+                    errors_handled += 1
                     continue
                 prs_conn = repo_node.get("pullRequests")
                 if not isinstance(prs_conn, dict):
@@ -274,7 +370,11 @@ class GitHubCollector:
                     closing_nums = [
                         int(ref["number"])
                         for ref in (closing_nodes or [])
-                        if isinstance(ref, dict) and isinstance(ref.get("number"), int)
+                        if isinstance(ref, dict)
+                        and isinstance(ref.get("number"), int)
+                        and isinstance(ref.get("repository"), dict)
+                        and ref["repository"].get("visibility") == "PUBLIC"
+                        and str(ref["repository"].get("nameWithOwner")).lower() == repo_slug.lower()
                     ]
                     matched = [num for num in closing_nums if num in collected_issue_numbers]
                     if not matched:
@@ -285,6 +385,11 @@ class GitHubCollector:
                     if not isinstance(pr_num, int):
                         continue
 
+                    head_repo = node.get("headRepository")
+                    if not isinstance(head_repo, dict) or head_repo.get("visibility") != "PUBLIC":
+                        node.pop("headRefName", None)
+                        node.pop("headRepository", None)
+                    node.pop("closingIssuesReferences", None)
                     pr_record = _graphql_node_to_pull_request(
                         node=node,
                         repo_full_name=repo_slug,
@@ -319,16 +424,15 @@ class GitHubCollector:
         run: CollectionRunRecord | None = None
 
         try:
-            # 1. Fetch repository metadata first so canonical `full_name` (redirects) is used
-            repo_res = await self._client.get_json(f"/repos/{owner}/{name}")
-            if not isinstance(repo_res.data, dict):
-                raise GitHubAPIError(
-                    repo_res.status_code,
-                    repo_res.url,
-                    "Expected JSON object from repository endpoint",
-                )
+            # Establish the canonical public boundary before evidence or cache writes.
+            scope, repo_res = await self._public_repository(input_slug)
+            owner, name = parse_repo_slug(scope.slug)
+            reference_scopes: dict[str, asyncio.Task[_RepositoryScope | None]] = {}
+            for key in ("parent", "source"):
+                if not _is_public(repo_res.data.get(key)):
+                    repo_res.data.pop(key, None)
             contributing_text, contributing_url, contrib_errors = await self._fetch_contributing(
-                owner, name
+                scope
             )
             errors_handled += contrib_errors
 
@@ -393,8 +497,10 @@ class GitHubCollector:
             )
 
             if target_remaining > 0:
+                issue_paths = scope.paths("issues")
                 async for page in self._client.paginate_get(
-                    f"/repos/{owner}/{name}/issues",
+                    issue_paths[0],
+                    allowed_paths=issue_paths,
                     params={
                         "state": state,
                         "per_page": per_page,
@@ -438,9 +544,8 @@ class GitHubCollector:
                     if page_issues_to_enrich:
                         enrich_tasks = [
                             self._enrich_issue(
-                                owner=owner,
-                                name=name,
-                                repo_slug=repo_slug,
+                                scope=scope,
+                                reference_scopes=reference_scopes,
                                 issue=iss,
                             )
                             for iss in page_issues_to_enrich
@@ -466,14 +571,26 @@ class GitHubCollector:
 
             # 3. Fetch discovered cross-referenced / linked PRs
             if all_discovered_prs:
-                pr_tasks = [
-                    self._fetch_pr_detail(
-                        pr_repo=pr_repo,
-                        pr_number=pr_num,
-                        linked_issue_numbers=sorted(linked_issues),
+                pr_tasks = []
+                for (pr_repo, pr_num), linked_issues in sorted(all_discovered_prs.items()):
+                    if pr_repo.lower() == scope.slug.lower():
+                        pr_scope: _RepositoryScope | None = scope
+                    else:
+                        ref = reference_scopes.get(pr_repo.lower())
+                        if ref is None:
+                            ref = asyncio.create_task(self._scope_or_none(pr_repo))
+                            reference_scopes[pr_repo.lower()] = ref
+                        pr_scope = await ref
+                    if pr_scope is None:
+                        errors_handled += 1
+                        continue
+                    pr_tasks.append(
+                        self._fetch_pr_detail(
+                            scope=pr_scope,
+                            pr_number=pr_num,
+                            linked_issue_numbers=sorted(linked_issues),
+                        )
                     )
-                    for (pr_repo, pr_num), linked_issues in sorted(all_discovered_prs.items())
-                ]
                 pr_results = await asyncio.gather(*pr_tasks)
                 for saved, err_count in pr_results:
                     if saved:
@@ -496,6 +613,8 @@ class GitHubCollector:
                 last_page=last_completed_page,
                 issues_collected=total_collected_for_run,
             )
+        except PublicRepositoryRequired:
+            raise
         except Exception as exc:
             if run is None:
                 run = self._store.create_collection_run(
@@ -503,7 +622,9 @@ class GitHubCollector:
                     state_filter=state,
                     per_page=min(100, max(10, limit)),
                 )
-            self._store.fail_collection_run(run.run_id, error_message=str(exc))
+            self._store.fail_collection_run(
+                run.run_id, error_message=self._client.redact_text(str(exc))
+            )
             raise
 
         summary.errors_handled = errors_handled

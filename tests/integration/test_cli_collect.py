@@ -48,6 +48,7 @@ def test_cli_collect_end_to_end_and_token_masking(
                 200,
                 json={
                     "full_name": "acme/demo",
+                    "private": False,
                     "name": "demo",
                     "owner": {"login": "acme"},
                     "default_branch": "main",

@@ -6,7 +6,7 @@ import asyncio
 import json
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Never
 
 import httpx
 import pytest
@@ -17,6 +17,7 @@ from ripot.config import Settings
 from ripot.github.client import (
     GitHubAPIError,
     GitHubClient,
+    GitHubClientError,
     GitHubNotFoundError,
     GitHubRateLimitError,
     ReadOnlyViolationError,
@@ -381,3 +382,135 @@ async def test_concurrent_proactive_rate_limit_wait_uses_lock() -> None:
     assert events[0] == "sleep:10.5"
     assert events[1] == "sleep_done"
     assert sorted(events[2:]) == ["req:/repos/acme/b", "req:/repos/acme/c"]
+
+
+@pytest.mark.parametrize(
+    "destination",
+    [
+        "https://other.example/api",
+        "https://api.github.com.example/api",
+        "http://api.github.com/api",
+        "https://api.github.com:8443/api",
+        "https://user@api.github.com/api",
+        "//api.github.com/api",
+        "https://[broken",
+        "https:/api.github.com/api",
+    ],
+)
+def test_url_boundary_rejects_unapproved_destinations(destination: str) -> None:
+    client = GitHubClient()
+    with pytest.raises(GitHubClientError):
+        client._resolve_url(destination)
+
+
+@pytest.mark.asyncio
+async def test_same_origin_redirect_keeps_client_auth_and_relative_pagination() -> None:
+    visited: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        visited.append(str(request.url))
+        assert request.headers.get("Authorization") == "Bearer unit-test-placeholder"
+        if request.url.path == "/first":
+            return httpx.Response(301, headers={"Location": "/renamed"})
+        if not request.url.params.get("page"):
+            return httpx.Response(200, json=[{"id": 1}], headers={"Link": '<?page=2>; rel="next"'})
+        return httpx.Response(200, json=[{"id": 2}])
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(handle)) as transport_client,
+        GitHubClient(
+            token=SecretStr("unit-test-placeholder"), http_client=transport_client
+        ) as client,
+    ):
+        pages = [page.items async for page in client.paginate_get("/first", max_pages=2)]
+    assert pages == [[{"id": 1}], [{"id": 2}]]
+    assert visited == [
+        "https://api.github.com/first",
+        "https://api.github.com/renamed",
+        "https://api.github.com/renamed?page=2",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_anonymous_requests_ignore_inherited_auth_and_allow_explicit_enterprise() -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://enterprise.example:8443/api/v3/repos/acme/widget"
+        assert "Authorization" not in request.headers
+        assert request.headers["Host"] == "enterprise.example:8443"
+        return httpx.Response(200, json={})
+
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(handle),
+            auth=("unused-username", "unused-password"),
+        ) as transport_client,
+        GitHubClient(
+            base_url="https://enterprise.example:8443/api/v3", http_client=transport_client
+        ) as client,
+    ):
+        await client.get_json("/repos/acme/widget")
+
+
+def test_token_resolution_defaults_to_anonymous(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("ripot.github.client.shutil.which", lambda _name: "/mock/gh")
+
+    def unexpected_gh(*args: object, **kwargs: object) -> Never:
+        pytest.fail("Default settings must not read GitHub CLI credentials")
+
+    monkeypatch.setattr("ripot.github.client.subprocess.run", unexpected_gh)
+    assert resolve_github_token(Settings(github_token=None)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"Location": "https://other.example/next"},
+        {"Location": "http://api.github.com/next"},
+        {"Location": "/repos/other/repo/issues"},
+        {"Link": '<https://other.example/next>; rel="next"'},
+        {"Link": '<https://api.github.com:9443/next>; rel="next"'},
+        {"Link": '</repositories/20/issues>; rel="next"'},
+    ],
+)
+async def test_unapproved_follow_up_stops_at_initial_response(metadata: dict[str, str]) -> None:
+    path = "/repos/acme/widget/issues"
+    allowed_paths = path, "/repositories/10/issues"
+    calls = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        assert request.url.path == path
+        return httpx.Response(302 if "Location" in metadata else 200, json=[], headers=metadata)
+
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(handle), follow_redirects=True
+        ) as transport_client,
+        GitHubClient(http_client=transport_client) as client,
+    ):
+        with pytest.raises(GitHubClientError):
+            async for _ in client.paginate_get(path, allowed_paths=allowed_paths):
+                pytest.fail("A page with an unapproved follow-up URL must be rejected")
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_unauthorized_error_excludes_upstream_message() -> None:
+    secret = "test-opaque-credential"
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == f"Bearer {secret}"
+        assert request.headers["Accept"] == "application/vnd.github.raw+json"
+        return httpx.Response(401, text=secret)
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(handle)) as transport_client,
+        GitHubClient(token=SecretStr(secret), http_client=transport_client) as client,
+    ):
+        with pytest.raises(GitHubAPIError, match="rejected the credential") as exc:
+            await client.get_json(
+                "/repos/acme/widget", headers={"Accept": "application/vnd.github.raw+json"}
+            )
+    assert secret not in str(exc.value)
