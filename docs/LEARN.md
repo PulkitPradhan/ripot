@@ -50,8 +50,8 @@ Weakly-Labelled / Unlabelled             Human-Verified (`ripot dataset annotate
 
 - **`uv`**: Fast Python environment and lockfile manager (`uv.lock`) keeping Python `3.12` reproducible across your laptop and GitHub Actions CI.
 - **`httpx` + `tenacity`**: `httpx` runs async HTTP requests to GitHub (`GET`-only) with HTTP `ETag`/`304` caching; `tenacity` handles exponential backoff on `429` rate limits and transient `5xx` errors.
-- **`sqlite3`**: Built-in local database (`WAL` mode) storing raw GitHub payloads, HTTP cache headers, and resumable collection state with zero external server setup.
-- **`pydantic` & `pydantic-settings`**: Strict typed schemas (`DatasetSample`, `VerificationPrediction`, `TrainingConfig`, `Settings`). Prevents silent bugs like invalid labels, fabricated `evidence_ids`, or accidental unverified samples sneaking into ground truth.
+- **`sqlite3`**: Built-in local database (`WAL` mode) storing redacted GitHub payloads, HTTP cache headers, and resumable collection state with zero external server setup.
+- **`pydantic` & `pydantic-settings`**: Strict typed schemas (`DatasetSample`, `VerificationPrediction`, `TrainingConfig`, `Settings`). Validates field types and labels. Separate evidence and provenance checks validate citations and research inputs.
 - **`typer` & `rich`**: Builds the CLI (`ripot collect`, `ripot dataset annotate`, `ripot eval`) and renders clean terminal tables/panels while escaping untrusted external markup.
 - **`scikit-learn` & `numpy` & `pandas`**: Powers the fast CPU classical ML baseline (`TfidfVectorizer` + `LogisticRegression`) and evaluation metrics.
 - **`pytest`, `respx`, `ruff`, `mypy`**: `respx` fakes GitHub HTTP responses offline so tests never hit the network; `ruff` enforces clean formatting/linting; `mypy` enforces strict static types.
@@ -64,7 +64,7 @@ Weakly-Labelled / Unlabelled             Human-Verified (`ripot dataset annotate
 RIPOT records whether labels came from heuristics or human review. Check the provenance before comparing results:
 
 1. **Collection (`ripot collect`)**: Fetches issues, comments, timeline events, `CONTRIBUTING.md`, and cross-referenced PRs. Importantly, GitHub's `/issues` endpoint returns pull requests too — `ripot` filters those out using `"pull_request" in item` so PRs aren't misclassified as issues.
-2. **Untrusted Data Rule**: External GitHub text can contain prompt injections, ANSI escape codes, or Rich markup. `ripot` strips control bytes (`src/ripot/github/sanitizer.py`) and wraps external text inside `[UNTRUSTED EXTERNAL DATA]` delimiters.
+2. **Untrusted Data Rule**: External GitHub text can contain prompt injections, ANSI escape codes, or Rich markup. `ripot` strips control bytes (`src/ripot/github/sanitizer.py`) and sends allowed repository fields in a bounded JSON message. The parser validates returned citations and can abstain on insufficient evidence.
 3. **Weak vs. Verified Labels**:
    - `ripot dataset build --weak-label` generates rough heuristic guesses marked `review_status="weakly_labelled"`.
    - `ripot dataset annotate` lets you inspect each issue and save your verified judgment into a separate `human_verified.jsonl` file (`review_status="human_verified"`).
@@ -74,7 +74,7 @@ RIPOT records whether labels came from heuristics or human review. Check the pro
 
 ## 5. Evaluation Methodology & Preventing Leakage
 
-An evaluation score is meaningless if the model "cheats" via data leakage. `ripot` checks for three common kinds of leakage. Current API responses may contain state or edits that were unavailable at an earlier cutoff:
+Evaluation can overstate performance if inputs contain information unavailable at prediction time. Current API responses may include later changes. RIPOT checks grouping and temporal eligibility and reports abstention alongside quality metrics.
 
 1. **Repo-Family & Fork Leakage**: Two issues from `pydantic/pydantic` and `pydantic/pydantic-ai` (or a fork) share maintainers, templates, and phrasing. `evaluation/splits.py` uses **Union-Find** to keep entire `repo_family` groups and linked PR clusters together inside a single split (`train`, `val`, or `test`).
 2. **Future-Event Leakage**: An issue collected today might already show a PR merged two weeks after the snapshot time `observed_at`. `strip_future_events` removes any comment, timeline event, or PR with `created_at > observed_at` before the rules, classical ML, or LLM ever sees the sample.
@@ -84,11 +84,10 @@ An evaluation score is meaningless if the model "cheats" via data leakage. `ripo
 
 ## 6. Future Training Process (`Qwen/Qwen3.5-2B` + BF16 LoRA)
 
-Once you have a human-verified dataset, connect AC power, and explicitly authorize training:
+Optional training requires eligible point-in-time data, verified AC power, and explicit authorization.
 
 1. **Why `Qwen/Qwen3.5-2B` + BF16 LoRA?**
-   - Your laptop has an RTX 5060 with **8 GB VRAM**.
-   - **BF16 LoRA** keeps base weights in 16-bit `bfloat16` and trains small low-rank adapter matrices (`lora_rank=16`, `lora_alpha=32`), using **~5 GB VRAM** — fitting comfortably inside 8 GB without the quantization discrepancies documented for 4-bit QLoRA on Qwen3.5.
+   - **BF16 LoRA** keeps base weights in 16-bit `bfloat16` and trains small low-rank adapter matrices (`lora_rank=16`, `lora_alpha=32`), using a smaller set of trainable parameters. Peak VRAM for RIPOT training is **NOT EVALUATED** and depends on the run configuration and host.
    - Instead of jumping to a larger 4B model when errors happen, Ripot improves data quality via **hard-example mining**, **iterative error analysis**, and optional **teacher-assisted distillation** (strictly in `train`, never in `test`).
 2. **Assistant-Only Loss**: `training/data.py` masks prompt tokens with `-100` so the model only learns to predict the structured verification JSON output rather than memorizing raw GitHub issue text.
 3. **Post-Training Quantization (`E07`)**: Only *after* BF16 LoRA quality is proven on `val`/`test` do we quantize (`int8`/`4bit` or CPU GGUF) and re-run the exact same benchmark to measure any accuracy/latency/VRAM trade-offs.
