@@ -51,8 +51,10 @@ Public-resource access is included in fine-grained tokens. Where repository
 permissions are needed for the requested resources, use **Metadata**, **Issues**,
 **Pull requests**, and **Contents** with read permissions only. [GitHub issues API](https://docs.github.com/en/rest/issues/issues#list-repository-issues) · [GitHub pull requests API](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) · [GitHub contents API](https://docs.github.com/en/rest/repos/contents#get-repository-content) · [GitHub GraphQL authentication](https://docs.github.com/en/graphql/guides/forming-calls-with-graphql#authenticating-with-graphql)
 
-Collection is read-only and public-repository scoped. Public text can still
-contain secrets and personal information. Store databases and exports with
+Collection is read-only. The collector verifies public visibility before
+requesting repository and related evidence. Visibility can change between GitHub
+requests, so use credentials without private access when available. Public text
+can still contain secrets and personal information. Store databases and exports with
 restricted access and review material before sharing it. [Data sources and governance](docs/DATA_SOURCES.md) · [Security policy](SECURITY.md)
 
 ## Research status
@@ -63,6 +65,8 @@ Proxy metrics describe agreement with heuristic targets. Human-verified
 recommendation quality, trained-model performance, and model-level
 prompt-injection resistance are **NOT EVALUATED**. The temporal checks have
 limits where historical GitHub state or edits cannot be reconstructed.
+Strict evaluation and training preparation require versioned point-in-time
+snapshot JSONL. Current SQLite aggregates remain useful for local triage.
 
 The project includes configuration and safeguards for optional BF16 LoRA training.
 Future work includes collecting time-consistent snapshots, independent human
