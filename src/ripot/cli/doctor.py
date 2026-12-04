@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib.metadata
 import os
 import platform
-import re
 import shutil
 import sqlite3
 import subprocess
@@ -47,8 +46,6 @@ ML_PACKAGES: tuple[str, ...] = (
     "transformers",
     "trl",
 )
-
-_GH_USER_RE = re.compile(r"account\s+([A-Za-z0-9-]+)")
 
 
 class CpuInfo(BaseModel):
@@ -113,8 +110,7 @@ class ToolchainInfo(BaseModel):
     git_branch: str | None = None
     git_dirty: bool | None = None
     gh_version: str | None = None
-    gh_authenticated: bool | None = None
-    gh_account: str | None = None
+    gh_cli_fallback_enabled: bool
     github_token_configured: bool
 
 
@@ -325,17 +321,6 @@ def read_toolchain_info(settings: Settings) -> ToolchainInfo:
     if gh_res and gh_res.returncode == 0 and gh_res.stdout.strip():
         gh_version = gh_res.stdout.splitlines()[0].strip()
 
-    gh_authenticated: bool | None = None
-    gh_account: str | None = None
-    if gh_version is not None:
-        auth_res = _run_cmd(["gh", "auth", "status"])
-        if auth_res is not None:
-            gh_authenticated = auth_res.returncode == 0
-            combined = f"{auth_res.stdout}\n{auth_res.stderr}"
-            match = _GH_USER_RE.search(combined)
-            if match:
-                gh_account = match.group(1)
-
     return ToolchainInfo(
         python_version=platform.python_version(),
         python_executable=os.path.realpath(sys.executable),
@@ -345,8 +330,7 @@ def read_toolchain_info(settings: Settings) -> ToolchainInfo:
         git_branch=git_branch,
         git_dirty=git_dirty,
         gh_version=gh_version,
-        gh_authenticated=gh_authenticated,
-        gh_account=gh_account,
+        gh_cli_fallback_enabled=settings.use_gh_cli,
         github_token_configured=settings.has_github_token,
     )
 
@@ -444,15 +428,8 @@ def render_doctor_report(report: DoctorReport, console: Console) -> None:
         dirty_label = "dirty" if tc.git_dirty else "clean"
         git_desc += f" · branch `{tc.git_branch}` ({dirty_label})"
 
-    if tc.gh_version:
-        auth_label = (
-            f"[green]authenticated ({tc.gh_account or 'active'})[/green]"
-            if tc.gh_authenticated
-            else "[yellow]not authenticated[/yellow]"
-        )
-        gh_desc = f"{tc.gh_version} · {auth_label}"
-    else:
-        gh_desc = "[dim]not found[/dim]"
+    gh_desc = tc.gh_version or "[dim]not found[/dim]"
+    fallback_desc = "enabled" if tc.gh_cli_fallback_enabled else "disabled"
 
     token_desc = "[green]configured[/green]" if tc.github_token_configured else "[dim]unset[/dim]"
     train_auth = (
@@ -470,7 +447,8 @@ def render_doctor_report(report: DoctorReport, console: Console) -> None:
     summary.add_row("SQLite", f"{tc.sqlite_version} (db_path={report.db_path})")
     summary.add_row("Git", git_desc)
     summary.add_row("GitHub CLI", gh_desc)
-    summary.add_row("GITHUB_TOKEN", token_desc)
+    summary.add_row("GitHub API Token", token_desc)
+    summary.add_row("GitHub CLI Credential Fallback", fallback_desc)
     summary.add_row("Training Auth", train_auth)
 
     console.print(Panel(summary, title="[bold]ripot doctor[/bold]", expand=False))

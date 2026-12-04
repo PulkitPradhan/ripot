@@ -44,7 +44,7 @@ async def _run_collection(
     export_jsonl: Path | None,
     concurrency: int,
     resume: bool,
-    use_gh_cli: bool,
+    use_gh_cli: bool | None,
     include_graphql: bool,
 ) -> CollectionSummary:
     settings = get_settings()
@@ -165,13 +165,13 @@ def collect_command(
             help="Start a fresh collection run instead of resuming an incomplete run.",
         ),
     ] = False,
-    no_gh_cli: Annotated[
-        bool,
+    use_gh_cli: Annotated[
+        bool | None,
         typer.Option(
-            "--no-gh-cli",
-            help="Disable fallback to `gh auth token` when GITHUB_TOKEN is unset.",
+            "--use-gh-cli/--no-gh-cli",
+            help="Opt in to GitHub CLI credentials when a dedicated token is unset.",
         ),
-    ] = False,
+    ] = None,
     graphql: Annotated[
         bool,
         typer.Option(
@@ -204,7 +204,7 @@ def collect_command(
                 export_jsonl=export_jsonl,
                 concurrency=concurrency,
                 resume=not no_resume,
-                use_gh_cli=not no_gh_cli,
+                use_gh_cli=use_gh_cli,
                 include_graphql=graphql,
             )
         )
