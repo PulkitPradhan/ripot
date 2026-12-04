@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from evaluation.baselines.classical_ml import ClassicalMLBaseline
 from evaluation.baselines.rules import RulesBaseline
@@ -22,6 +23,7 @@ from evaluation.splits import LeakageCheckReport, build_leakage_free_splits, ver
 from ripot.datasets.schema import DatasetSample
 from ripot.datasets.store import load_samples_jsonl
 from ripot.github.models import utc_now_iso
+from ripot.verification.guards import TemporalEvidenceError, research_sample
 
 BaselineChoice = Literal["rules", "classical_ml", "classical-ml"]
 NormalizedBaseline = Literal["rules", "classical_ml"]
@@ -48,6 +50,8 @@ class BenchmarkReport(BaseModel):
     warning: str | None = None
     split_counts: dict[str, int]
     evaluated_sample_count: int
+    temporal_exclusions: dict[str, int] = Field(default_factory=dict)
+    label_provenance_counts: dict[str, int] = Field(default_factory=dict)
     leakage_check: LeakageCheckReport
     metrics: EvaluationMetrics
     resources: ResourceMetrics
@@ -74,13 +78,13 @@ def classify_ground_truth_kind(samples: Sequence[DatasetSample]) -> GroundTruthK
     review_statuses: set[str] = set()
     for sample in samples:
         if (
-            sample.provenance.review_status == "unlabelled"
+            sample.provenance.review_status in {"unlabelled", "disputed"}
             or sample.target.status is None
             or sample.target.recommend is None
         ):
             msg = (
-                f"Refusing evaluation on unlabelled sample {sample.sample_id!r} "
-                "(review_status='unlabelled' or null target.status/target.recommend)."
+                "Refusing evaluation on an unlabelled or disputed sample "
+                "(invalid review status or null target.status/target.recommend)."
             )
             raise ValueError(msg)
         review_statuses.add(sample.provenance.review_status)
@@ -105,7 +109,7 @@ def run_benchmark(
     n_bootstrap: int = 1000,
     seed: int = 42,
 ) -> BenchmarkReport:
-    """Run leakage-free evaluation for a CPU-safe baseline and return ``BenchmarkReport``."""
+    """Evaluate a CPU baseline on partitioned, temporally screened snapshots."""
     norm_baseline = normalize_baseline_name(baseline)
     resolved_exp_id = experiment_id or (
         "E01_rules" if norm_baseline == "rules" else "E02_classical_ml"
@@ -120,20 +124,34 @@ def run_benchmark(
         )
         raise ValueError(msg)
 
-    gt_kind = classify_ground_truth_kind(samples)
+    input_gt_kind = classify_ground_truth_kind(samples)
     warning: str | None = None
-    if gt_kind != "human_verified":
+    if input_gt_kind != "human_verified":
         if not allow_weak_labels:
             msg = (
-                f"Dataset ground truth kind is {gt_kind!r} (contains non-human-verified labels). "
+                f"Dataset ground truth kind is {input_gt_kind!r} "
+                "(contains non-human-verified labels). "
                 "Pass allow_weak_labels=True (or --allow-weak-labels in CLI) to run "
                 "proxy evaluation explicitly."
             )
             raise WeakLabelEvaluationError(msg)
         warning = WEAK_LABEL_WARNING_BANNER
 
+    temporal_exclusions: Counter[str] = Counter()
+    eligible: list[DatasetSample] = []
+    for sample in samples:
+        try:
+            eligible.append(research_sample(sample))
+        except TemporalEvidenceError as exc:
+            temporal_exclusions[str(exc)] += 1
+    if not eligible:
+        excluded = "; ".join(
+            f"{reason} ({count})" for reason, count in sorted(temporal_exclusions.items())
+        )
+        raise ValueError(f"NOT EVALUATED: No temporally eligible snapshots. {excluded}")
+
     splits = build_leakage_free_splits(
-        samples,
+        eligible,
         train_ratio=train_ratio,
         val_ratio=val_ratio,
         test_ratio=test_ratio,
@@ -150,7 +168,7 @@ def run_benchmark(
             )
             raise ValueError(msg)
         if not splits.train:
-            msg = "Training split is empty; cannot fit ClassicalMLBaseline."
+            msg = "NOT EVALUATED: Training split is empty; cannot fit ClassicalMLBaseline."
             raise ValueError(msg)
         evaluator = ClassicalMLBaseline(random_state=seed).fit(splits.train)
         eval_samples = splits.val if split == "val" else splits.test
@@ -165,9 +183,11 @@ def run_benchmark(
 
     if not eval_samples:
         msg = (
-            f"Selected split {split!r} is empty "
+            f"NOT EVALUATED: Selected split {split!r} is empty "
             f"(train={len(splits.train)}, val={len(splits.val)}, test={len(splits.test)})."
         )
+        if splits.temporal_partition_warning:
+            msg += f" {splits.temporal_partition_warning}"
         raise ValueError(msg)
 
     predictions, resources = measure_inference_resources(
@@ -186,7 +206,7 @@ def run_benchmark(
         baseline=norm_baseline,
         model_name=exp_cfg.model_name,
         split=split,
-        ground_truth_kind=gt_kind,
+        ground_truth_kind=classify_ground_truth_kind(eval_samples),
         warning=warning,
         split_counts={
             "train": len(splits.train),
@@ -194,6 +214,18 @@ def run_benchmark(
             "test": len(splits.test),
         },
         evaluated_sample_count=len(eval_samples),
+        temporal_exclusions=dict(sorted(temporal_exclusions.items())),
+        label_provenance_counts=dict(
+            Counter(
+                "teacher_distilled"
+                if (sample.provenance.weak_label_rule_version or "").startswith(
+                    "teacher_distilled_"
+                )
+                and sample.provenance.review_status == "weakly_labelled"
+                else sample.provenance.review_status
+                for sample in eval_samples
+            )
+        ),
         leakage_check=leakage,
         metrics=metrics,
         resources=resources,

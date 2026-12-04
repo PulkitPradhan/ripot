@@ -276,8 +276,9 @@ def test_deterministic_rule_classifier_strips_future_events() -> None:
     )
 
     pred = clf.evaluate_sample(sample)
-    assert pred.status == ClassificationLabel.ACTIONABLE
-    assert pred.recommend is True
+    assert pred.status == ClassificationLabel.NEEDS_INVESTIGATION
+    assert pred.abstained
+    assert not pred.recommend
     assert pred.retrieved_pr_numbers == []
     assert "pr_999" not in pred.evidence_ids
     assert "comment_future" not in pred.evidence_ids
@@ -408,3 +409,21 @@ def test_experiment_registry_uses_sole_2b_model_and_gates_llm_runs() -> None:
         else:
             with pytest.raises(ExperimentGatedError, match="Phase 1"):
                 ensure_experiment_executable(cfg)
+
+
+def test_classical_baseline_refuses_a_target_that_lost_support() -> None:
+    sample = _sample_fixture(
+        80,
+        extra_evidence=[
+            EvidenceItem(
+                id="later_comment",
+                kind="comment",
+                source_ref="https://github.com/acme/demo/issues/80#issuecomment-9",
+                created_at="2026-01-06T00:00:00Z",
+                text="Observation came later.",
+            )
+        ],
+    )
+    sample.target.evidence_ids = ["later_comment"]
+    with pytest.raises(ValueError, match="missing or stale target"):
+        ClassicalMLBaseline().fit([sample])

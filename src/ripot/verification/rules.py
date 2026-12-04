@@ -18,7 +18,7 @@ from ripot.evidence.extractor import (
     NEEDS_INVESTIGATION_LABELS,
     NON_ACTIONABLE_LABELS,
 )
-from ripot.verification.guards import parse_iso_datetime, strip_future_events
+from ripot.verification.guards import TemporalEvidenceError, parse_iso_datetime, strip_future_events
 from ripot.verification.models import VerificationPrediction
 
 _RESTRICTION_LABELS: frozenset[str] = frozenset(
@@ -108,7 +108,10 @@ class DeterministicRuleClassifier:
 
     def evaluate_sample(self, sample: DatasetSample) -> VerificationPrediction:
         """Evaluate a single ``DatasetSample`` after stripping future events."""
-        clean = strip_future_events(sample)
+        try:
+            clean = strip_future_events(sample)
+        except TemporalEvidenceError as exc:
+            return VerificationPrediction.insufficient_evidence(sample.sample_id, str(exc))
         evidence_ids_available = {item.id for item in clean.evidence}
         cited_ids: list[str] = []
         conditions: list[ClassificationLabel] = []
