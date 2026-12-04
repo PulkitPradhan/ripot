@@ -54,7 +54,7 @@ dev = [
 ripot = "ripot.cli.main:app"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/ripot"]
+packages = ["src/ripot", "evaluation", "training"]
 
 [tool.ruff]
 target-version = "py312"
