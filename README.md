@@ -1,91 +1,74 @@
-# ripot
+# RIPOT
 
-**ripot** is a local-first, evidence-driven open-source contribution intelligence agent built with Python 3.12. It investigates GitHub issues alongside comments, timeline events, competing pull requests, and contribution guidelines to distinguish genuinely actionable contribution opportunities from claimed, restricted, duplicated, or already-resolved issues.
+RIPOT helps contributors investigate whether a public GitHub issue is worth
+working on. It gathers the issue, maintainer guidance, discussions, and related
+pull requests so a contributor can check for claims, restrictions, duplicate
+work, or an existing fix before spending time on a patch.
 
-## Objective
+Use its evidence to make your own decision. Check the current issue and
+repository policy before acting. Avoid automated comments, mass issue claiming,
+and duplicate pull requests.
 
-- Collect verifiable GitHub evidence cleanly via read-only, rate-limit-aware REST and GraphQL clients.
-- Ground every triage decision in cited, inspectable repository evidence while treating all external repository text as untrusted data.
-- Benchmark deterministic rules and classical ML baselines on leakage-free splits before fine-tuning **`Qwen/Qwen3.5-2B`** via **BF16 LoRA**.
+## CPU setup
 
-## Hardware & Power Guardrails
-
-- **AC Power Policy:** Local GPU training and heavy CUDA inference must **not** run on battery power (`ACAD/online = 0`). `training/train.py` and `training/preflight.py` refuse execution unless **both** AC power is verified (`online == 1`) and explicit authorization (`RIPOT_AUTHORIZE_TRAINING=true` + `--authorize-training`) is supplied.
-- **Tight Disk Budget:** Root filesystem free space on the development laptop is ~18 GiB (`docs/ENVIRONMENT.md`). Heavy CUDA/ML packages (`[project.optional-dependencies].ml`, `unsloth`) are intentionally isolated from the Phase 1 CPU `.venv`.
-
-## Setup with `uv`
-
-```bash
-# Install core + dev + CPU evaluation dependencies (Python 3.12)
-uv sync --python 3.12 --extra eval
-
-# Copy environment template if needed (never commit .env)
-cp .env.example .env
-```
-
-## Project Layout
-
-```text
-ripot/
-├── src/ripot/
-│   ├── config.py          # Typed runtime configuration via pydantic-settings
-│   ├── cli/               # Typer CLI: doctor, collect, dataset, eval
-│   ├── github/            # Async read-only REST/GraphQL client, collector, sanitizer
-│   ├── discovery/         # Bounded GH Archive & SWE-bench semantic source adapters
-│   ├── evidence/          # Evidence extraction, policy checks, weak-label heuristics
-│   ├── verification/      # Structured predictions, future-event guards, rule classifier
-│   ├── datasets/          # Versioned Pydantic dataset schema, builder, JSONL/manifest store
-│   ├── inference/         # Provider-independent Qwen/Qwen3.5-2B inference interface & parser
-│   └── storage/           # SQLite persistence, HTTP ETag cache, resumable runs
-├── training/              # BF16 LoRA config, SFT prep, AC-power/auth preflight, train.py
-├── evaluation/            # Leakage-free splits, metrics, resource hooks, baselines, benchmark
-├── data/                  # Local raw/processed data (gitignored) + safe manifests/
-├── tests/                 # Unit, integration, and fixture tests
-└── docs/                  # Architecture, data sources, evaluation, training, handoff & learn guides
-```
-
-## CLI Commands
+Install Git and uv, then run these commands from the checkout. Python 3.12 is
+required.
 
 ```bash
-# System, power, GPU, git/gh, and dependency diagnostics
+uv sync --locked --python 3.12 --extra eval
 uv run ripot --help
 uv run ripot doctor
-uv run ripot doctor --json
-
-# Read-only GitHub collection into SQLite
 uv run ripot collect --repo OWNER/REPO --limit 20
-
-# Build, inspect, validate, annotate, and export datasets
-uv run ripot dataset build --db data/raw/ripot.sqlite3 --output data/processed/candidates.jsonl --weak-label
+uv run ripot dataset build --db data/raw/ripot.sqlite3 \
+  --output data/processed/candidates.jsonl --weak-label
 uv run ripot dataset stats --input data/processed/candidates.jsonl
-uv run ripot dataset validate --input data/processed/candidates.jsonl
-uv run ripot dataset annotate --input data/processed/candidates.jsonl --output data/processed/human_verified.jsonl
-uv run ripot dataset export --input data/processed/human_verified.jsonl --output data/processed/verified_export.jsonl --verified-only
-uv run ripot dataset fetch-gharchive --hour 2026-11-01-12 --output data/raw/gharchive_sample.jsonl --limit 100
-
-# CPU-safe leakage-free baseline evaluation
-uv run ripot eval --baseline rules
-uv run ripot eval --baseline classical-ml --split val
-
-# Training dry-run (CPU-safe) and preflight guard check
-uv run python training/train.py --config training/configs/qwen3_5_2b_bf16_lora.yaml --dry-run
 ```
 
-## Documentation
+Keep credentials and generated data out of Git. Review the evidence with
+`ripot dataset annotate` before trusting a triage label.
 
-- [`docs/ENVIRONMENT.md`](docs/ENVIRONMENT.md) — Verified hardware, OS, toolchain, and power state
-- [`docs/DATA_SOURCES.md`](docs/DATA_SOURCES.md) — GitHub APIs, GH Archive, SWE-bench, and Hugging Face dataset evaluations
-- [`docs/EVALUATION_PROTOCOL.md`](docs/EVALUATION_PROTOCOL.md) — Leakage prevention, metrics, abstention accounting, and error analysis
-- [`docs/MODEL_RESEARCH.md`](docs/MODEL_RESEARCH.md) — Blackwell `sm_120` compatibility and `Qwen/Qwen3.5-2B` BF16 LoRA decision
-- [`docs/TRAINING.md`](docs/TRAINING.md) — Isolated training setup, preflight guardrails, and post-quantization benchmarking
-- [`docs/HANDOFF.md`](docs/HANDOFF.md) — Phase 1 -> Phase 2 engineering handoff
-- [`docs/LEARN.md`](docs/LEARN.md) — Beginner-friendly architectural walkthrough
+## Data flow
 
-## Quality Checks
+| Stage | Implementation |
+| --- | --- |
+| Collect | The GitHub collector reads repository policies, issues, comments, timeline events, and related pull requests. |
+| Store | SQLite holds evidence and the conditional HTTP cache locally. |
+| Construct and review | The dataset pipeline assembles evidence IDs, records provenance, and supports weak labels and manual annotation. |
+| Evaluate | The CPU harness runs rules or classical ML and reports grouping checks, coverage, abstention, and recommendation metrics. |
+| Optional model | The structured inference interface and guarded LoRA training entry point are research infrastructure. |
 
-```bash
-uv run ruff check .
-uv run ruff format --check .
-uv run mypy src tests evaluation training
-uv run pytest
-```
+## GitHub access and local privacy
+
+Use anonymous REST for public repositories when its rate limit is sufficient.
+For higher limits or optional GraphQL enrichment, set a dedicated
+`RIPOT_GITHUB_TOKEN` through your environment or an ignored `.env` file.
+`GITHUB_TOKEN` is accepted for compatibility. GitHub CLI credential fallback
+requires explicit opt-in.
+
+Use a fine-grained token restricted to the necessary repositories and read access.
+Public-resource access is included in fine-grained tokens. Where repository
+permissions are needed for the requested resources, use **Metadata**, **Issues**,
+**Pull requests**, and **Contents** with read permissions only. [GitHub issues API](https://docs.github.com/en/rest/issues/issues#list-repository-issues) · [GitHub pull requests API](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) · [GitHub contents API](https://docs.github.com/en/rest/repos/contents#get-repository-content) · [GitHub GraphQL authentication](https://docs.github.com/en/graphql/guides/forming-calls-with-graphql#authenticating-with-graphql)
+
+Collection is read-only and public-repository scoped. Public text can still
+contain secrets and personal information. Store databases and exports with
+restricted access and review material before sharing it. [Data sources and governance](docs/DATA_SOURCES.md) · [Security policy](SECURITY.md)
+
+## Research status
+
+The historical v1 manifest reports 420 weakly labelled samples across 12
+repositories and 11 repository families. It records zero human-verified samples.
+Proxy metrics describe agreement with heuristic targets. Human-verified
+recommendation quality, trained-model performance, and model-level
+prompt-injection resistance are **NOT EVALUATED**. The temporal checks have
+limits where historical GitHub state or edits cannot be reconstructed.
+
+The project includes configuration and safeguards for optional BF16 LoRA training.
+Future work includes collecting time-consistent snapshots, independent human
+annotation, and held-out evaluation. [Evaluation protocol](docs/EVALUATION_PROTOCOL.md) · [Training guide](docs/TRAINING.md)
+
+## Development and licensing
+
+Use the full CPU verification suite before opening PRs. The repository currently
+has no project-wide software license. Source datasets and model components have
+their own terms. [Contributing](CONTRIBUTING.md) · [Development environment](docs/ENVIRONMENT.md)

@@ -61,7 +61,7 @@ Weakly-Labelled / Unlabelled             Human-Verified (`ripot dataset annotate
 
 ## 4. The Dataset Pipeline & Why Provenance Matters
 
-A common ML mistake is mixing rough heuristic guesses with verified human labels. `ripot` keeps them strictly separate:
+RIPOT records whether labels came from heuristics or human review. Check the provenance before comparing results:
 
 1. **Collection (`ripot collect`)**: Fetches issues, comments, timeline events, `CONTRIBUTING.md`, and cross-referenced PRs. Importantly, GitHub's `/issues` endpoint returns pull requests too — `ripot` filters those out using `"pull_request" in item` so PRs aren't misclassified as issues.
 2. **Untrusted Data Rule**: External GitHub text can contain prompt injections, ANSI escape codes, or Rich markup. `ripot` strips control bytes (`src/ripot/github/sanitizer.py`) and wraps external text inside `[UNTRUSTED EXTERNAL DATA]` delimiters.
@@ -74,7 +74,7 @@ A common ML mistake is mixing rough heuristic guesses with verified human labels
 
 ## 5. Evaluation Methodology & Preventing Leakage
 
-An evaluation score is meaningless if the model "cheats" via data leakage. `ripot` prevents three subtle kinds of leakage:
+An evaluation score is meaningless if the model "cheats" via data leakage. `ripot` checks for three common kinds of leakage. Current API responses may contain state or edits that were unavailable at an earlier cutoff:
 
 1. **Repo-Family & Fork Leakage**: Two issues from `pydantic/pydantic` and `pydantic/pydantic-ai` (or a fork) share maintainers, templates, and phrasing. `evaluation/splits.py` uses **Union-Find** to keep entire `repo_family` groups and linked PR clusters together inside a single split (`train`, `val`, or `test`).
 2. **Future-Event Leakage**: An issue collected today might already show a PR merged two weeks after the snapshot time `observed_at`. `strip_future_events` removes any comment, timeline event, or PR with `created_at > observed_at` before the rules, classical ML, or LLM ever sees the sample.
