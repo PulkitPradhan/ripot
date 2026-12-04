@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -199,6 +200,19 @@ def test_prepare_sft_dataset_excludes_test_and_unlabelled_and_strips_future() ->
         ),
     ]
 
+    note = "The retry count should be < 10."
+    verified_samples[1].provenance.notes = note
+    verified_samples[1].related_prs = [
+        PullRequestRef(
+            number=145,
+            repo_full_name=repo,
+            title="Closed related PR",
+            state="closed",
+            created_at="2026-01-01T00:00:00Z",
+            html_url=f"https://github.com/{repo}/pull/145",
+        )
+        for repo in ("other/first", "other/second")
+    ]
     prepared = prepare_sft_dataset([*verified_samples, *extra_samples], cfg)
     assert prepared.leakage_check.passed is True
     assert len(prepared.train_examples) == 6
@@ -218,6 +232,9 @@ def test_prepare_sft_dataset_excludes_test_and_unlabelled_and_strips_future() ->
 
     # A temporally screened row has a prompt and target without future data.
     first_ex = prepared.train_examples[0]
+    assert "<" not in first_ex.target_json
+    assert json.loads(first_ex.target_json)["rationale"] == note
+    assert first_ex.messages[-1]["content"] == first_ex.target_json
     assert "future_comment" not in first_ex.prompt_messages[1]["content"]
     assert "Future PR" not in first_ex.prompt_messages[1]["content"]
     parsed_back = parse_structured_prediction(first_ex.target_json, verified_samples[1])

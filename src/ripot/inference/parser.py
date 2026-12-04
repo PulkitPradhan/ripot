@@ -17,7 +17,7 @@ from pydantic import (
 )
 
 from ripot.datasets.schema import ClassificationLabel, DatasetSample
-from ripot.verification.guards import strip_future_events
+from ripot.verification.guards import strip_future_events, unambiguous_pr_numbers
 from ripot.verification.models import VerificationPrediction
 from ripot.verification.rules import DeterministicRuleClassifier
 
@@ -68,7 +68,9 @@ def _extract_json_payload(raw_text: str) -> dict[str, Any]:
 
     try:
         decoded = json.loads(candidate, object_pairs_hook=_unique_json_object)
-    except (json.JSONDecodeError, RecursionError):
+    except StructuredOutputError:
+        raise
+    except (ValueError, RecursionError):
         raise StructuredOutputError("Invalid JSON in model output.") from None
 
     if not isinstance(decoded, dict):
@@ -100,11 +102,8 @@ def parse_structured_prediction(
 
     valid_evidence_ids = {item.id for item in clean_sample.evidence}
     cited_ids = list(dict.fromkeys(parsed.evidence_ids))
-    repos_by_number: dict[int, set[str]] = {}
-    for pr in sample.related_prs:
-        repos_by_number.setdefault(pr.number, set()).add(pr.repo_full_name.casefold())
-    known_prs = {
-        pr.number for pr in clean_sample.related_prs if len(repos_by_number[pr.number]) == 1
+    known_prs = set(unambiguous_pr_numbers(sample.related_prs)) & {
+        pr.number for pr in clean_sample.related_prs
     }
     cited_prs = list(dict.fromkeys(parsed.retrieved_pr_numbers))
     unknown_ids = set(cited_ids) - valid_evidence_ids

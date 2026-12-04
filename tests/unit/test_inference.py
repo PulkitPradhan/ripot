@@ -453,3 +453,14 @@ def test_parser_rejects_ambiguous_cross_repo_pr_numbers() -> None:
     )
     with pytest.raises(StructuredOutputError, match="PR numbers"):
         parse_structured_prediction(output, sample)
+
+
+def test_parse_structured_prediction_rejects_json_value_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def reject_value(*args: object, **kwargs: object) -> object:
+        raise ValueError("A JSON value could not be converted")
+
+    monkeypatch.setattr("ripot.inference.parser.json.loads", reject_value)
+    with pytest.raises(StructuredOutputError, match="Invalid JSON"):
+        parse_structured_prediction("{}", _make_sample())

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections import Counter
 from collections.abc import Sequence
 from typing import Literal
@@ -17,8 +16,8 @@ from evaluation.splits import (
 )
 from ripot.datasets.schema import ClassificationLabel, DatasetSample, ReviewStatus
 from ripot.github.sanitizer import sanitize_text, scrub_secrets
-from ripot.inference.prompts import build_evidence_messages
-from ripot.verification.guards import TemporalEvidenceError, research_sample
+from ripot.inference.prompts import build_evidence_messages, serialize_chat_json
+from ripot.verification.guards import TemporalEvidenceError, research_sample, unambiguous_pr_numbers
 from training.config import TrainingConfig
 
 
@@ -80,17 +79,17 @@ def _build_target_json(sample: DatasetSample) -> str:
     recommend = (sample.target.status == ClassificationLabel.ACTIONABLE) and bool(
         sample.target.recommend
     )
-    payload = {
+    payload: dict[str, object] = {
         "status": sample.target.status.value,
         "secondary_conditions": [cond.value for cond in sample.target.secondary_conditions],
         "recommend": recommend,
         "confidence": 1.0,
         "evidence_ids": list(sample.target.evidence_ids),
-        "retrieved_pr_numbers": [pr.number for pr in sample.related_prs],
+        "retrieved_pr_numbers": unambiguous_pr_numbers(sample.related_prs),
         "abstained": abstained,
         "rationale": sanitize_text(scrub_secrets(sample.provenance.notes or ""), max_length=2_000),
     }
-    return json.dumps(payload, ensure_ascii=False)
+    return serialize_chat_json(payload)
 
 
 def _format_sft_example(

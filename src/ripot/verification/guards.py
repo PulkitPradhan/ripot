@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from datetime import UTC, datetime
 
 from ripot.datasets.schema import (
@@ -78,6 +79,15 @@ def _usable_pr(pr: PullRequestRef, cutoff: datetime) -> bool:
 
 def _pr_key(repo_full_name: str, pr_number: int) -> tuple[str, int]:
     return (repo_full_name.strip().lower(), pr_number)
+
+
+def unambiguous_pr_numbers(prs: Sequence[PullRequestRef]) -> list[int]:
+    """Return PR numbers that identify exactly one repository in the sample."""
+    repositories: dict[int, set[str]] = {}
+    for pr in prs:
+        repo, number = _pr_key(pr.repo_full_name, pr.number)
+        repositories.setdefault(number, set()).add(repo)
+    return [number for number, repos in repositories.items() if len(repos) == 1]
 
 
 def _usable_evidence(

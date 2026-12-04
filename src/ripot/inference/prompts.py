@@ -36,6 +36,12 @@ def _text(value: str | None, limit: int = 256) -> str:
     return sanitize_text(scrub_secrets(value or ""), max_length=limit)
 
 
+def serialize_chat_json(payload: dict[str, object]) -> str:
+    """Encode a message without literal chat-template angle delimiters."""
+    content = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+    return content.replace("<", "\\u003c").replace(">", "\\u003e")
+
+
 def build_evidence_messages(sample: DatasetSample) -> list[dict[str, str]]:
     """Serialize allowlisted evidence fields with one JSON boundary."""
     clean = strip_future_events(sample)
@@ -43,7 +49,7 @@ def build_evidence_messages(sample: DatasetSample) -> list[dict[str, str]]:
         raise TemporalEvidenceError("An evidence identifier cannot be safely represented.")
     policy = clean.contribution_policy
     completeness = clean.completeness
-    payload = {
+    payload: dict[str, object] = {
         "prompt_version": PROMPT_TEMPLATE_VERSION,
         "temporal_provenance": clean.temporal_provenance,
         "observed_at": clean.observed_at,
@@ -96,9 +102,7 @@ def build_evidence_messages(sample: DatasetSample) -> list[dict[str, str]]:
             for pr in clean.related_prs
         ],
     }
-    content = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
-    # Keep model chat-template delimiters out of the rendered message.
-    content = content.replace("<", "\\u003c").replace(">", "\\u003e")
+    content = serialize_chat_json(payload)
     if len(content) > _MAX_PROMPT_CHARS:
         raise TemporalEvidenceError("The evidence exceeds the supported prompt size.")
     return [{"role": "system", "content": _SYSTEM_PROMPT}, {"role": "user", "content": content}]
