@@ -263,3 +263,40 @@ def test_timeline_event_record_validation(tmp_path: Path) -> None:
             )
         )
         assert store.count_rows("timeline_events") == 1
+
+
+def test_persistence_redacts_nested_credentials_and_preserves_references(tmp_path: Path) -> None:
+    source = "https://github.com/acme/widget/issues/10"
+    with SQLiteStore(tmp_path / "data.sqlite3") as store:
+        store.upsert_repository(
+            _make_repo().model_copy(
+                update={
+                    "raw_json": json.dumps(
+                        {"nested": [{"Authorization": "fictional credential", "source": source}]}
+                    ),
+                    "contributing_text": 'Password: "fictional credential"',
+                }
+            )
+        )
+        row = store.connection.execute("SELECT * FROM repositories").fetchone()
+        assert "fictional credential" not in row["contributing_text"]
+        assert json.loads(row["raw_json"]) == {
+            "nested": [{"Authorization": "[REDACTED]", "source": source}]
+        }
+
+
+def test_cache_minimizes_profile_fields_and_redacts_validator(tmp_path: Path) -> None:
+    secret = "ghp_" + "FictionalPlaceholder123456789"
+    with SQLiteStore(tmp_path / "data.sqlite3") as store:
+        store.put_http_cache(
+            cache_key="test",
+            url="https://api.github.com/repos/acme/widget/issues",
+            etag=f'"{secret}"',
+            last_modified=None,
+            status_code=200,
+            body_json=json.dumps([{"user": {"login": "alice", "email": "alice@example.invalid"}}]),
+        )
+        cached = store.get_http_cache("test")
+        assert cached is not None
+        assert cached.etag is None
+        assert json.loads(cached.body_json) == [{"user": {"login": "alice"}}]

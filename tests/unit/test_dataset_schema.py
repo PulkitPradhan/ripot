@@ -21,7 +21,7 @@ from ripot.datasets.schema import (
     resolve_primary_label,
     validate_sample_invariants,
 )
-from ripot.datasets.store import save_samples_jsonl
+from ripot.datasets.store import load_samples_jsonl, save_samples_jsonl, validate_dataset_file
 
 
 def _make_sample(
@@ -267,3 +267,23 @@ def test_save_samples_jsonl_rejects_model_copy_invariant_violations(tmp_path: Pa
     with pytest.raises(ValueError, match="Duplicate sample_id"):
         save_samples_jsonl([base, base.model_copy()], out_path)
     assert not out_path.exists()
+
+
+def test_dataset_roundtrip_redacts_during_load_and_export(tmp_path: Path) -> None:
+    sample = _make_sample().model_copy(update={"issue_body": 'Password: "fictional credential"'})
+    sample_path = tmp_path / "sample.jsonl"
+    sample_path.write_text(sample.model_dump_json() + "\n", encoding="utf-8")
+    loaded = load_samples_jsonl(sample_path)[0]
+    assert "fictional credential" not in loaded.issue_body
+    assert loaded.sample_id == sample.sample_id
+
+    save_samples_jsonl([sample], sample_path)
+    assert "fictional credential" not in sample_path.read_text(encoding="utf-8")
+
+
+def test_validation_errors_omit_input_data(tmp_path: Path) -> None:
+    invalid = tmp_path / "invalid.jsonl"
+    invalid.write_text('{"unknown_field":"fictional password"}\n', encoding="utf-8")
+    report = validate_dataset_file(invalid)
+    assert not report.valid
+    assert all("fictional password" not in error for error in report.errors)
