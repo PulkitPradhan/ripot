@@ -22,7 +22,7 @@ from tenacity import AsyncRetrying, RetryCallState, retry_if_exception, stop_aft
 
 from ripot.config import Settings, get_settings
 from ripot.github.models import RateLimitState, utc_now_iso
-from ripot.github.sanitizer import scrub_secrets
+from ripot.github.sanitizer import scrub_json, scrub_secrets
 from ripot.storage.sqlite import CachedHTTPResponse, SQLiteStore
 
 logger = logging.getLogger(__name__)
@@ -610,7 +610,9 @@ class GitHubClient:
                 )
             self.cache_hits += 1
             return FetchResult(
-                data=json.loads(cached.body_json),
+                data=scrub_json(
+                    json.loads(cached.body_json), self._secret_values(), minimize_profiles=True
+                ),
                 status_code=cached.status_code,
                 url=clean_url,
                 fetched_at=fetched_at,
@@ -632,9 +634,8 @@ class GitHubClient:
                 self._response_error(response.status_code),
             )
 
-        body_text = response.text
         try:
-            parsed = response.json()
+            parsed = scrub_json(response.json(), self._secret_values(), minimize_profiles=True)
         except ValueError:
             raise GitHubAPIError(response.status_code, clean_url, "Invalid JSON response") from None
 
@@ -645,7 +646,7 @@ class GitHubClient:
                 etag=self._safe_validator(response.headers.get("ETag")),
                 last_modified=self._safe_validator(response.headers.get("Last-Modified")),
                 status_code=response.status_code,
-                body_json=body_text,
+                body_json=json.dumps(parsed, ensure_ascii=False),
                 fetched_at=fetched_at,
                 next_url=next_url,
             )
@@ -774,4 +775,4 @@ class GitHubClient:
                 graphql_url,
                 "Expected JSON object in GraphQL response",
             )
-        return data
+        return scrub_json(data, self._secret_values(), minimize_profiles=True)
