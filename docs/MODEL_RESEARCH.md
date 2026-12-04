@@ -8,11 +8,11 @@ This document records verified hardware compatibility, model-selection decisions
 
 Verified against the target development workstation (see [ENVIRONMENT.md](ENVIRONMENT.md)) and upstream CUDA/PyTorch/Blackwell requirements:
 
-| Component | Verified Specification / Requirement | Notes |
+| Component | Target or requirement | Notes |
 | --- | --- | --- |
-| **GPU** | NVIDIA GeForce RTX 5060 Laptop GPU (`sm_120`, Blackwell) | **8151 MiB** total VRAM (~6823 MiB free at inspection) |
-| **Driver / CUDA UMD** | Driver / KMD `615.78.08`, CUDA UMD `13.4` | Supports modern Blackwell `sm_120` execution |
-| **System RAM / Disk** | 14 GiB RAM (29 GiB swap), `/dev/mapper/omarchy_root` (~18 GiB free) | Tight disk budget prevents installing CUDA wheels into Phase 1 CPU `.venv` |
+| **Target GPU** | NVIDIA Blackwell (`sm_120`) | Compatibility target for optional training |
+| **Driver / CUDA** | CUDA-capable driver compatible with the selected wheel | Verify on the training host |
+| **Storage** | Space for isolated dependencies, weights, and checkpoints | Keep CUDA dependencies outside the CPU environment |
 | **PyTorch** | `torch >= 2.7.0` (`cu128` / `cu130` wheels) | Required for native Blackwell `sm_120` CUDA kernels; older builds fail kernel dispatch |
 | **`bitsandbytes`** | `bitsandbytes >= 0.48.1` | Ships `sm_100`/`sm_120` CUDA 12.x/13.x kernels; used for **post-finetune** quantization (`E07`) only |
 | **`transformers` / `unsloth`** | `transformers >= 5` (required for `Qwen3_5ForConditionalGeneration`) | `unsloth` / `unsloth_zoo` bring strict version pins and custom Triton kernels; isolate in a dedicated training venv |
@@ -35,7 +35,7 @@ Verified against the target development workstation (see [ENVIRONMENT.md](ENVIRO
 | **Native Context Window** | `262,144` tokens | `262,144` tokens | — |
 | **License** | Apache 2.0 | Apache 2.0 | — |
 | **Estimated BF16 LoRA VRAM** | **~5 GB VRAM** | **~10 GB VRAM** | Exceeds BF16 target |
-| **Fits 8151 MiB RTX 5060 Laptop?** | **Yes** (with headroom for 2048-token sequences & OS display buffer) | **No** (exceeds 8151 MiB VRAM) | **Excluded** per sole-model strategy |
+| **Estimated fit on an 8 GiB Blackwell GPU** | Plausible at 2,048 tokens. Requires measurement. | Higher estimated VRAM | Outside project model scope |
 
 ### Why 4B Models Were Excluded
 
