@@ -147,14 +147,14 @@ class ClassicalMLBaseline:
         cleaned: list[DatasetSample] = []
         labels: list[str] = []
         for sample in train_samples:
-            if sample.target.status is None:
-                msg = (
-                    f"Cannot train ClassicalMLBaseline on unlabelled sample "
-                    f"{sample.sample_id!r} (target.status is None)."
+            clean = strip_future_events(sample)
+            if clean.target.status is None:
+                raise ValueError(
+                    "Cannot fit ClassicalMLBaseline on an unlabelled sample "
+                    "or a sample with a missing or stale target."
                 )
-                raise ValueError(msg)
-            cleaned.append(strip_future_events(sample))
-            labels.append(sample.target.status.value)
+            cleaned.append(clean)
+            labels.append(clean.target.status.value)
 
         unique_labels = sorted(set(labels))
         if len(unique_labels) == 1:
