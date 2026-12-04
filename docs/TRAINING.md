@@ -66,7 +66,7 @@ uv run python training/train.py \
   --dry-run
 ```
 
-`--dry-run` executes `prepare_sft_dataset(...)`, verifies zero cross-split leakage, strips future events (`strip_future_events`), excludes `test` split samples, and exits `0` without importing `torch` or touching the GPU.
+`--dry-run` executes `prepare_sft_dataset(...)`, screens for [point-in-time provenance](EVALUATION_PROTOCOL.md#supplying-point-in-time-data) and viable targets, checks known grouping and chronology, and excludes the test split. A dry run can report empty splits and does not import `torch` or start training. Successful fine-tuning and trained-model evaluation are **NOT EVALUATED**.
 
 ---
 

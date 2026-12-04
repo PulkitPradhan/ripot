@@ -90,6 +90,7 @@ def _make_sample(
         created_at="2026-01-01T00:00:00Z",
         updated_at="2026-01-02T00:00:00Z",
         observed_at=observed_at,
+        temporal_provenance="point_in_time",
         html_url=f"https://github.com/{repo_full_name}/issues/{issue_number}",
         evidence=evidence,
         related_prs=prs,
@@ -200,7 +201,7 @@ def test_prepare_sft_dataset_excludes_test_and_unlabelled_and_strips_future() ->
 
     prepared = prepare_sft_dataset([*verified_samples, *extra_samples], cfg)
     assert prepared.leakage_check.passed is True
-    assert len(prepared.train_examples) == 7
+    assert len(prepared.train_examples) == 6
     assert len(prepared.val_examples) == 1
     assert prepared.excluded_counts["test_split"] == 2
     assert prepared.excluded_counts["unlabelled"] == 1
@@ -212,11 +213,14 @@ def test_prepare_sft_dataset_excludes_test_and_unlabelled_and_strips_future() ->
     assert "fam08/repo#9" not in all_sft_ids
     assert "fam09/repo#10" not in all_sft_ids
 
-    # Future comment/PR from sample 0 must be stripped from prompt and target JSON.
+    assert prepared.excluded_counts["temporal_or_stale_target"] == 1
+    assert "fam00/repo#1" not in all_sft_ids
+
+    # A temporally screened row has a prompt and target without future data.
     first_ex = prepared.train_examples[0]
     assert "future_comment" not in first_ex.prompt_messages[1]["content"]
     assert "Future PR" not in first_ex.prompt_messages[1]["content"]
-    parsed_back = parse_structured_prediction(first_ex.target_json, verified_samples[0])
+    parsed_back = parse_structured_prediction(first_ex.target_json, verified_samples[1])
     assert parsed_back.status == ClassificationLabel.ACTIONABLE
     assert parsed_back.recommend is True
     assert parsed_back.retrieved_pr_numbers == []

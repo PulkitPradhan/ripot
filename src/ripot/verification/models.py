@@ -23,6 +23,18 @@ class VerificationPrediction(BaseModel):
     abstained: bool = False
     rationale: str = ""
 
+    @classmethod
+    def insufficient_evidence(cls, sample_id: str, rationale: str) -> VerificationPrediction:
+        """Return the same conservative outcome for unavailable evidence across backends."""
+        return cls(
+            sample_id=sample_id,
+            status=ClassificationLabel.NEEDS_INVESTIGATION,
+            recommend=False,
+            confidence=0.0,
+            abstained=True,
+            rationale=rationale,
+        )
+
     @field_validator("rationale", mode="before")
     @classmethod
     def _sanitize_rationale(cls, value: object) -> str:

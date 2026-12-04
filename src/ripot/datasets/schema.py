@@ -114,6 +114,8 @@ class EvidenceItem(BaseModel):
     author: str | None = None
     author_association: str | None = None
     created_at: str | None = None
+    updated_at: str | None = None
+    captured_at: str | None = None
     text: str
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -144,6 +146,8 @@ class PullRequestRef(BaseModel):
     merged_at: str | None = None
     created_at: str | None = None
     updated_at: str | None = None
+    closed_at: str | None = None
+    captured_at: str | None = None
     author_login: str | None = None
     closing_issue_numbers: list[int] = Field(default_factory=list)
     html_url: str = Field(min_length=1)
@@ -163,6 +167,7 @@ class ContributionPolicy(BaseModel):
     contributing_url: str | None = None
     summary: str | None = None
     restrictions_detected: list[str] = Field(default_factory=list)
+    captured_at: str | None = None
 
     @field_validator("summary", mode="before")
     @classmethod
@@ -240,6 +245,7 @@ class DatasetSample(BaseModel):
     updated_at: str
     closed_at: str | None = None
     observed_at: str
+    temporal_provenance: Literal["unknown", "point_in_time", "retrospective"] = "unknown"
     html_url: str = Field(min_length=1)
     evidence: list[EvidenceItem] = Field(default_factory=list)
     related_prs: list[PullRequestRef] = Field(default_factory=list)

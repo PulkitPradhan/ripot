@@ -34,18 +34,21 @@ def _make_sample(
             id="repo_metadata",
             kind="repo_metadata",
             source_ref="https://api.github.com/repos/acme/demo",
+            created_at="2026-01-02T00:00:00Z",
             text=f"repo=acme/demo | issue=#{idx}",
         ),
         EvidenceItem(
             id="issue_body",
             kind="issue_body",
             source_ref=f"https://github.com/acme/demo/issues/{idx}",
+            created_at="2026-01-02T00:00:00Z",
             text="Detailed reproduction steps.",
         ),
         EvidenceItem(
             id="comment_1",
             kind="comment",
             source_ref=f"https://github.com/acme/demo/issues/{idx}#issuecomment-1",
+            created_at="2026-01-02T00:00:00Z",
             text="I am working on this.",
         ),
     ]
@@ -55,6 +58,7 @@ def _make_sample(
                 id=f"pr_{pr.number}",
                 kind="pull_request",
                 source_ref=pr.html_url,
+                created_at="2026-01-02T00:00:00Z",
                 text=f"PR #{pr.number}: {pr.title}",
                 metadata={"pr_number": pr.number, "repo_full_name": pr.repo_full_name},
             )
@@ -103,6 +107,7 @@ def _pr(num: int) -> PullRequestRef:
         number=num,
         repo_full_name="acme/demo",
         title=f"Fix #{num}",
+        created_at="2026-01-02T00:00:00Z",
         state="open",
         html_url=f"https://github.com/acme/demo/pull/{num}",
     )

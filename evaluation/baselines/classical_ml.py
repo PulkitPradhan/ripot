@@ -36,7 +36,7 @@ def _extract_sample_text(clean: DatasetSample) -> str:
 
 
 def _extract_structured_row(clean: DatasetSample) -> list[float]:
-    """Build leakage-free numeric feature vector from non-future structured metadata."""
+    """Build temporally screened numeric feature vector from non-future structured metadata."""
     open_prs = [pr for pr in clean.related_prs if pr.state.lower() == "open" and not pr.merged]
     draft_prs = [pr for pr in open_prs if pr.draft]
     merged_prs = [pr for pr in clean.related_prs if pr.merged]

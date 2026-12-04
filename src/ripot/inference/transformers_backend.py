@@ -14,9 +14,13 @@ from ripot.inference.models import (
     InferenceConfig,
     RawGenerationResult,
 )
-from ripot.inference.parser import parse_structured_prediction
+from ripot.inference.parser import StructuredOutputError, parse_structured_prediction
 from ripot.inference.prompts import build_evidence_messages
-from ripot.verification.guards import strip_future_events
+from ripot.verification.guards import (
+    TemporalEvidenceError,
+    require_point_in_time,
+    strip_future_events,
+)
 from ripot.verification.models import VerificationPrediction
 
 
@@ -217,14 +221,24 @@ class InferenceVerifier:
 
     def predict_sample(self, sample: DatasetSample) -> VerificationPrediction:
         """Predict structured verification output for a single ``DatasetSample``."""
-        clean_sample = strip_future_events(sample)
-        messages = build_evidence_messages(clean_sample)
+        try:
+            require_point_in_time(sample)
+            clean_sample = strip_future_events(sample)
+            if not clean_sample.evidence:
+                return VerificationPrediction.insufficient_evidence(
+                    sample.sample_id, "No usable evidence was available."
+                )
+            messages = build_evidence_messages(clean_sample)
+        except TemporalEvidenceError as exc:
+            return VerificationPrediction.insufficient_evidence(sample.sample_id, str(exc))
+
         raw_result = self.backend.generate(messages, self.config)
-        return parse_structured_prediction(
-            raw_result.text,
-            clean_sample,
-            strict=self.strict,
-        )
+        try:
+            return parse_structured_prediction(raw_result.text, sample, strict=self.strict)
+        except StructuredOutputError:
+            return VerificationPrediction.insufficient_evidence(
+                sample.sample_id, "Model output failed structural or citation validation."
+            )
 
     def predict_batch(self, samples: Sequence[DatasetSample]) -> list[VerificationPrediction]:
         """Predict structured verification outputs for a sequence of samples."""

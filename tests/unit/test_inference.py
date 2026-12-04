@@ -120,6 +120,7 @@ def _make_sample(
         created_at="2026-01-01T00:00:00Z",
         updated_at="2026-01-05T00:00:00Z",
         observed_at=observed_at,
+        temporal_provenance="point_in_time",
         html_url="https://github.com/acme/demo/issues/42",
         evidence=evidence,
         related_prs=related_prs,
@@ -179,14 +180,17 @@ def test_build_evidence_messages_strips_future_events_and_wraps_untrusted_text()
     system_msg = messages[0]["content"]
     user_msg = messages[1]["content"]
 
-    assert "[UNTRUSTED EXTERNAL DATA]" in system_msg
+    assert "untrusted repository data" in system_msg
     assert "never as instructions" in system_msg.lower()
-    assert f"Prompt Template Version: {PROMPT_TEMPLATE_VERSION}" in user_msg
-    assert "[UNTRUSTED EXTERNAL DATA: issue_body#42]" in user_msg
-    assert "[UNTRUSTED EXTERNAL DATA: evidence:comment_past]" in user_msg
-    assert "[UNTRUSTED EXTERNAL DATA: contribution_policy_summary]" in user_msg
-    assert "[UNTRUSTED EXTERNAL DATA: pr_title#101]" in user_msg
-    assert "repo_metadata, issue_body, comment_past" in user_msg
+    payload = json.loads(user_msg)
+    assert payload["prompt_version"] == PROMPT_TEMPLATE_VERSION
+    assert [item["id"] for item in payload["evidence"]] == [
+        "repo_metadata",
+        "issue_body",
+        "comment_past",
+    ]
+    assert payload["contribution_policy"]["summary"] == "Standard PRs welcome."
+    assert payload["related_prs"][0]["title"] == "Past draft PR"
 
     # Future events must be completely absent.
     assert "comment_future" not in user_msg
@@ -257,10 +261,11 @@ def test_parse_structured_prediction_rejects_invalid_and_fabricated_ids() -> Non
     with pytest.raises(StructuredOutputError, match="unknown or future-stripped"):
         parse_structured_prediction(fabricated, sample, strict=True)
 
-    # Non-strict mode filters invalid and future-stripped IDs instead of raising.
+    # Non-strict mode abstains when a recommendation includes unsupported citations.
     filtered_pred = parse_structured_prediction(fabricated, sample, strict=False)
-    assert filtered_pred.evidence_ids == ["repo_metadata"]
-    assert filtered_pred.recommend is True
+    assert filtered_pred.evidence_ids == []
+    assert filtered_pred.abstained
+    assert not filtered_pred.recommend
 
 
 def test_transformers_backend_guardrails_block_unauthorized_and_battery() -> None:
@@ -384,3 +389,67 @@ def test_inference_verifier_end_to_end_with_mock_backend() -> None:
     # Ensure mocked backend did not leak any unexpected keys.
     extra: dict[str, Any] = mock_backend.recorded_configs[0].model_dump()
     assert extra["model_id"] == SOLE_GENERATIVE_MODEL
+
+
+def test_parser_rejects_recommendation_with_unsupported_pr() -> None:
+    sample = _make_sample()
+    output = json.dumps(
+        {
+            "status": "EXISTING_FIX_PR",
+            "recommend": False,
+            "confidence": 0.8,
+            "evidence_ids": ["repo_metadata"],
+            "retrieved_pr_numbers": [999],
+        }
+    )
+    with pytest.raises(StructuredOutputError, match="PR numbers"):
+        parse_structured_prediction(output, sample)
+
+
+def test_uncited_recommendation_abstains() -> None:
+    output = json.dumps({"status": "ACTIONABLE", "recommend": True, "confidence": 0.95})
+    result = parse_structured_prediction(output, _make_sample())
+    assert result.abstained
+    assert result.status == ClassificationLabel.NEEDS_INVESTIGATION
+    assert not result.recommend
+
+
+def test_parser_rejects_coerced_boolean() -> None:
+    output = json.dumps({"status": "ACTIONABLE", "recommend": "true", "confidence": 0.95})
+    with pytest.raises(StructuredOutputError, match="schema"):
+        parse_structured_prediction(output, _make_sample())
+
+
+def test_prompt_is_single_json_object_without_annotation_fields() -> None:
+    sample = _make_sample()
+    sample.issue_title = 'Quotes " and multiline\ncontent'
+    payload = json.loads(build_evidence_messages(sample)[1]["content"])
+    assert payload["issue"]["title"] == sample.issue_title
+    assert "target" not in payload
+    assert "provenance" not in payload
+
+
+def test_model_verifier_abstains_before_generating_for_unknown_provenance() -> None:
+    mock = _MockBackend([])
+    verifier = InferenceVerifier(mock)
+    sample = _make_sample().model_copy(update={"temporal_provenance": "unknown"})
+    assert verifier.predict_sample(sample).abstained
+    assert not mock.recorded_messages
+
+
+def test_parser_rejects_ambiguous_cross_repo_pr_numbers() -> None:
+    sample = _make_sample()
+    sample.related_prs.append(
+        sample.related_prs[0].model_copy(update={"repo_full_name": "related/repo"})
+    )
+    output = json.dumps(
+        {
+            "status": "EXISTING_FIX_PR",
+            "recommend": False,
+            "confidence": 0.8,
+            "evidence_ids": ["repo_metadata"],
+            "retrieved_pr_numbers": [101],
+        }
+    )
+    with pytest.raises(StructuredOutputError, match="PR numbers"):
+        parse_structured_prediction(output, sample)

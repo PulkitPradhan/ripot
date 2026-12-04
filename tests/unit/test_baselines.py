@@ -276,8 +276,9 @@ def test_deterministic_rule_classifier_strips_future_events() -> None:
     )
 
     pred = clf.evaluate_sample(sample)
-    assert pred.status == ClassificationLabel.ACTIONABLE
-    assert pred.recommend is True
+    assert pred.status == ClassificationLabel.NEEDS_INVESTIGATION
+    assert pred.abstained
+    assert not pred.recommend
     assert pred.retrieved_pr_numbers == []
     assert "pr_999" not in pred.evidence_ids
     assert "comment_future" not in pred.evidence_ids

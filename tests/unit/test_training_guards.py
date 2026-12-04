@@ -49,6 +49,7 @@ def _sample(idx: int) -> DatasetSample:
         created_at="2026-01-01T00:00:00Z",
         updated_at="2026-01-02T00:00:00Z",
         observed_at=f"2026-01-{10 + idx:02d}T00:00:00Z",
+        temporal_provenance="point_in_time",
         html_url=f"https://github.com/{repo}/issues/{idx + 1}",
         evidence=[
             EvidenceItem(

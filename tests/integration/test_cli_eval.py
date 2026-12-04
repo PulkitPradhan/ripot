@@ -101,6 +101,7 @@ def _make_eval_sample(
         created_at="2026-01-01T00:00:00Z",
         updated_at="2026-01-03T00:00:00Z",
         observed_at=observed_at,
+        temporal_provenance="point_in_time",
         html_url=f"https://github.com/{repo_full_name}/issues/{idx}",
         evidence=ev,
         related_prs=prs,
@@ -249,7 +250,7 @@ def test_cli_eval_weak_label_warning_vs_strict_verified(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Weakly labelled datasets require `--allow-weak-labels` or emit fallback warning."""
+    """Weak proxy benchmarks require explicit opt-in, including default-path selection."""
     weak_path = tmp_path / "data" / "processed" / "candidates.jsonl"
     save_samples_jsonl(_build_multi_family_dataset(review_status="weakly_labelled"), weak_path)
     monkeypatch.chdir(tmp_path)
@@ -270,10 +271,10 @@ def test_cli_eval_weak_label_warning_vs_strict_verified(
     assert res_allowed.exit_code == 0, res_allowed.output
     assert WEAK_LABEL_WARNING_BANNER in res_allowed.output
 
-    # Omitted --input falls back to candidates.jsonl with warning banner...
+    # Default path selection does not grant permission for a proxy benchmark.
     res_fallback = runner.invoke(app, ["eval", "--baseline", "rules"])
-    assert res_fallback.exit_code == 0, res_fallback.output
-    assert WEAK_LABEL_WARNING_BANNER in res_fallback.output
+    assert res_fallback.exit_code != 0
+    assert "allow-weak-labels" in res_fallback.output
 
     # ...unless --strict-verified is passed!
     res_strict = runner.invoke(app, ["eval", "--baseline", "rules", "--strict-verified"])
@@ -311,3 +312,19 @@ def test_cli_eval_refuses_gated_llm_experiment_and_unlabelled_data(tmp_path: Pat
     )
     assert res_unlabelled.exit_code != 0
     assert "unlabelled" in res_unlabelled.output.lower()
+
+
+def test_benchmark_excludes_legacy_and_retrospective_rows() -> None:
+    from evaluation.benchmark import run_benchmark
+
+    sample = _make_eval_sample(
+        repo_family="example",
+        idx=1,
+        observed_at="2026-01-15T00:00:00Z",
+        status=ClassificationLabel.ACTIONABLE,
+        recommend=True,
+    )
+    with pytest.raises(ValueError, match="NOT EVALUATED"):
+        run_benchmark([sample.model_copy(update={"temporal_provenance": "unknown"})])
+    with pytest.raises(ValueError, match="NOT EVALUATED"):
+        run_benchmark([sample.model_copy(update={"temporal_provenance": "retrospective"})])
