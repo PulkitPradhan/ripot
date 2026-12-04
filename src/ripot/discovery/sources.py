@@ -17,7 +17,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ripot.datasets.schema import ClassificationLabel
-from ripot.github.sanitizer import sanitize_optional_text, sanitize_text
+from ripot.github.sanitizer import sanitize_optional_text, sanitize_text, scrub_json
 
 GHARCHIVE_BASE_URL = "https://data.gharchive.org"
 ALLOWED_GHARCHIVE_EVENT_TYPES: frozenset[str] = frozenset(
@@ -111,6 +111,7 @@ class GHArchiveFetchSummary(BaseModel):
 
 
 def _parse_gharchive_event(raw: Mapping[str, Any], line_index: int) -> GHArchiveEventSample | None:
+    raw = scrub_json(dict(raw))
     event_type = raw.get("type")
     if not isinstance(event_type, str) or event_type not in ALLOWED_GHARCHIVE_EVENT_TYPES:
         return None
@@ -119,11 +120,6 @@ def _parse_gharchive_event(raw: Mapping[str, Any], line_index: int) -> GHArchive
     repo_name = repo_obj.get("name") if isinstance(repo_obj, Mapping) else None
     if not isinstance(repo_name, str) or not repo_name.strip():
         return None
-
-    actor_obj = raw.get("actor")
-    actor_login: str | None = None
-    if isinstance(actor_obj, Mapping) and isinstance(actor_obj.get("login"), str):
-        actor_login = sanitize_text(actor_obj["login"].strip(), max_length=256) or None
 
     payload = raw.get("payload")
     payload_map: Mapping[str, Any] = payload if isinstance(payload, Mapping) else {}
@@ -173,7 +169,6 @@ def _parse_gharchive_event(raw: Mapping[str, Any], line_index: int) -> GHArchive
         event_id=event_id,
         event_type=typed_event,
         repo_full_name=sanitize_text(repo_name.strip(), max_length=256),
-        actor_login=actor_login,
         created_at=created_at,
         action=action,
         issue_number=issue_number,
@@ -347,6 +342,7 @@ def parse_swebench_record(raw: Mapping[str, Any]) -> SWEBenchSemanticPair:
     contribution availability; therefore ``semantic_matching_only=True`` and
     ``contribution_label=None`` (never ``ACTIONABLE``).
     """
+    raw = scrub_json(dict(raw))
     instance_id = str(raw["instance_id"]).strip()
     repo = str(raw["repo"]).strip()
     problem_statement = raw.get("problem_statement")
