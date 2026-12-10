@@ -1,43 +1,31 @@
-# Contributing to `ripot`
+# Contributing to RIPOT
 
-## Development Workflow
+Check open issues and pull requests for overlapping work before starting. Follow
+maintainer instructions for claiming issues, discussing significant changes,
+and submitting pull requests. Use RIPOT evidence as a starting point for
+manual review. Avoid automated outreach, mass issue claiming, and duplicate PRs.
 
-1. Create a branch off `main` (e.g., `feat/<scope>`, `fix/<scope>`, `chore/<scope>`).
-2. Set up the Python 3.12 environment with `uv`:
-   ```bash
-   uv sync --python 3.12 --extra eval
-   uv run pre-commit install
-   ```
-3. Make focused, modular, strictly typed changes following PEP 8.
-4. Add unit or integration tests under `tests/unit/` or `tests/integration/`.
+## Development
 
-## Conventional Commits
-
-Use [Conventional Commits](https://www.conventionalcommits.org/) for commit messages and PR titles:
-
-- `feat: ...` — new functionality
-- `fix: ...` — bug fix
-- `chore: ...` — tooling, dependencies, repo maintenance
-- `docs: ...` — documentation only
-- `test: ...` — adding or updating tests
-- `refactor: ...` — code change without altering behavior
-
-## Branch & PR Policy
-
-- Do not push directly to `main`; open a pull request from a feature/chore branch.
-- Never commit secrets (`.env`, tokens), raw/processed datasets, SQLite databases, or model weights.
-- CI must pass on every pull request before merge.
-
-## Testing & Linting Commands
+Create a focused branch from `main` and use a purpose-driven name such as
+`fix/collection-policy`. Use Conventional Commits and a descriptive PR title.
+Preserve authorship and any required attribution. [Repository workflow](AGENTS.md)
 
 ```bash
-# Lint & formatting
+uv sync --locked --python 3.12 --extra eval
 uv run ruff check .
 uv run ruff format --check .
-
-# Strict type checking
 uv run mypy src tests evaluation training
-
-# Test suite
 uv run pytest
 ```
+
+Use synthetic fixtures and mocked HTTP for network security tests. Keep
+credentials, raw and processed data, evaluation artifacts containing evidence,
+and model weights out of commits. Reproduction details involving real sensitive
+data belong in the private reporting process. [Security policy](SECURITY.md)
+
+## Pull requests
+
+Record the problem, root cause, implementation, compatibility impact,
+limitations, and verification results. Wait for passing CI, independent review,
+and owner approval before merging.

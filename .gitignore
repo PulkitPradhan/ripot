@@ -39,3 +39,21 @@ data/processed/*
 outputs/
 checkpoints/
 mlruns/
+
+# Local training, database sidecars, credentials and diagnostics
+.venv-*/
+*.sqlite-*
+*.sqlite3-*
+*.db-*
+*.pem
+*.key
+credentials.json
+*.credentials.json
+.agent-logs/
+.codex/
+.claude/
+logs/
+*.log
+*.tmp
+*.bak
+*~
