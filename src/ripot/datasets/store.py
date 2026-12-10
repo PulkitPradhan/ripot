@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
 from ripot.datasets.schema import (
     DATASET_SCHEMA_VERSION,
@@ -15,7 +16,7 @@ from ripot.datasets.schema import (
     validate_sample_invariants,
 )
 from ripot.github.models import utc_now_iso
-from ripot.github.sanitizer import scrub_secrets
+from ripot.github.sanitizer import scrub_json, scrub_secrets
 
 
 class DatasetValidationReport(BaseModel):
@@ -75,19 +76,21 @@ def save_samples_jsonl(samples: Sequence[DatasetSample], output_path: Path) -> i
     for idx, sample in enumerate(samples):
         if sample.sample_id in seen_ids:
             msg = f"Duplicate sample_id {sample.sample_id!r} at index {idx}"
-            raise ValueError(msg)
+            raise ValueError(scrub_secrets(msg))
         seen_ids.add(sample.sample_id)
 
         errors = validate_sample_invariants(sample)
         if errors:
             msg = f"Invalid DatasetSample {sample.sample_id!r} at index {idx}: {'; '.join(errors)}"
-            raise ValueError(msg)
+            raise ValueError(scrub_secrets(msg))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     count = 0
     with output_path.open("w", encoding="utf-8") as handle:
         for sample in samples:
-            handle.write(sample.model_dump_json() + "\n")
+            handle.write(
+                json.dumps(scrub_json(sample.model_dump(mode="json")), ensure_ascii=False) + "\n"
+            )
             count += 1
     return count
 
@@ -101,10 +104,10 @@ def load_samples_jsonl(input_path: Path) -> list[DatasetSample]:
             if not stripped:
                 continue
             try:
-                sample = DatasetSample.model_validate_json(stripped)
-            except ValidationError as exc:
-                msg = f"Invalid DatasetSample on line {line_no} of {input_path}: {exc}"
-                raise ValueError(msg) from exc
+                sample = DatasetSample.model_validate(scrub_json(json.loads(stripped)))
+            except (ValueError, RecursionError):
+                msg = f"Invalid DatasetSample on line {line_no}"
+                raise ValueError(msg) from None
             samples.append(sample)
     return samples
 
@@ -123,9 +126,9 @@ def validate_dataset_file(input_path: Path) -> DatasetValidationReport:
                 continue
             total_rows += 1
             try:
-                sample = DatasetSample.model_validate_json(stripped)
-            except ValidationError as exc:
-                errors.append(f"Line {line_no}: {exc}")
+                sample = DatasetSample.model_validate(scrub_json(json.loads(stripped)))
+            except (ValueError, RecursionError):
+                errors.append(f"Line {line_no}: invalid dataset sample or JSON")
                 continue
 
             row_errors = validate_sample_invariants(sample)
@@ -245,12 +248,12 @@ def write_manifest(
     manifest = DatasetManifest(
         schema_version=DATASET_SCHEMA_VERSION,
         created_at=utc_now_iso(),
-        processed_file=scrub_secrets(processed_path.as_posix()),
+        processed_file=scrub_secrets(processed_path.name),
         processed_sha256=sha256_hex,
         processed_size_bytes=size_bytes,
         total_samples=stats.total_samples,
-        repositories=sorted(stats.by_repo.keys()),
-        repo_families=sorted(stats.by_repo_family.keys()),
+        repositories=sorted(map(scrub_secrets, stats.by_repo)),
+        repo_families=sorted(map(scrub_secrets, stats.by_repo_family)),
         counts_by_review_status=stats.by_review_status,
         counts_by_status=stats.by_status,
         counts_by_issue_state=stats.by_issue_state,

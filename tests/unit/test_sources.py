@@ -75,7 +75,7 @@ def test_fetch_gharchive_sample_streams_filters_and_caps_at_limit(tmp_path: Path
                     "issue": {"number": 42, "title": "Bug title"},
                     "comment": {
                         "body": "Reproduced!",
-                        "html_url": "https://github.com/acme/demo/issues/42#issuecomment-1",
+                        "html_url": "https://github.com/acme/demo/issues/42?access_token=fictional#issuecomment-1",
                     },
                 },
             }
@@ -120,11 +120,15 @@ def test_fetch_gharchive_sample_streams_filters_and_caps_at_limit(tmp_path: Path
     ]
     assert len(rows) == 2
     assert rows[0].event_id == "e2"
+    assert rows[0].actor_login is None
     assert rows[0].title == "Bug title"
     assert rows[0].body == "Crash details"
     assert rows[0].requires_api_enrichment is True
     assert rows[1].event_id == "e3"
     assert rows[1].issue_number == 42
+    assert rows[1].html_url is not None
+    assert rows[1].html_url.endswith("#issuecomment-1")
+    assert "fictional" not in rows[1].html_url
 
 
 def test_fetch_gharchive_sample_rejects_corrupt_truncated_and_http_errors(tmp_path: Path) -> None:

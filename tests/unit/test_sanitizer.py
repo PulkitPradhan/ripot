@@ -8,6 +8,7 @@ from ripot.github.sanitizer import (
     TRUNCATION_MARKER,
     sanitize_optional_text,
     sanitize_text,
+    scrub_json,
     scrub_secrets,
     wrap_untrusted_text,
 )
@@ -69,3 +70,50 @@ def test_scrub_secrets_redacts_tokens_and_auth_headers() -> None:
     assert "ghp_1234567890abcdef123456" not in scrubbed
     assert "github_pat_1234567890abcdef" not in scrubbed
     assert "[REDACTED]" in scrubbed
+
+
+@pytest.mark.parametrize(
+    ("message", "value"),
+    [
+        ('Authorization: Basic "fictional-demo-value"', "fictional-demo-value"),
+        ('{"Password": "fictional credential"}', "fictional credential"),
+        ('Password: "unfinished value\nnext line', "unfinished value"),
+        ("https://example.com/task?report=7&access%5Ftoken=fakepass#context", "fakepass"),
+        ("https://person:password@example.com/task", "person:password"),
+        ("debug: hf_" + "FictionalPlaceholder12345", "FictionalPlaceholder12345"),
+    ],
+)
+def test_sanitize_text_redacts_credentials(message: str, value: str) -> None:
+    assert value not in sanitize_text(message)
+
+
+def test_sanitize_text_redacts_before_truncating() -> None:
+    secret = "ghp_" + "FictionalPlaceholder123456789"
+    raw = f"issue report: {secret} " + "x" * 100
+    bounded = sanitize_text(raw, max_length=34)
+    assert "ghp_" not in bounded
+    assert bounded.startswith("issue report:")
+
+
+def test_sanitize_text_strips_directional_controls_preserving_unicode() -> None:
+    arabic = "\u0645\u0631\u062d\u0628\u0627"
+    assert sanitize_text(f"café \u202eabc\u202c \u2067{arabic}\u2069") == f"café abc {arabic}"
+
+
+def test_recursive_redaction_handles_known_credential_spellings() -> None:
+    secret = "fictional runtime key/1"
+    source = "https://example.invalid/issues/1?page=2"
+    result = scrub_json(
+        {"events": [{"text": secret}, {"url": source}, {"headers": {"AuthorIZation": 42}}]},
+        extra_secrets=iter([secret]),
+    )
+    assert result == {
+        "events": [
+            {"text": "[REDACTED]"},
+            {"url": source},
+            {"headers": {"AuthorIZation": "[REDACTED]"}},
+        ]
+    }
+    assert "fictional%20runtime%20key%2F1" not in scrub_secrets(
+        "...fictional%20runtime%20key%2F1", extra_secrets=[secret]
+    )

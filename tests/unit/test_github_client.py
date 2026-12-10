@@ -218,7 +218,7 @@ async def test_exhausted_rate_limit_retries_raise_rate_limit_error() -> None:
 @pytest.mark.asyncio
 async def test_conditional_etag_cache_and_304_not_modified(tmp_path: Path) -> None:
     """Client stores ETag/Last-Modified, sends conditional headers, and handles 304."""
-    secret = "ghp_cache_secret_should_never_be_persisted"
+    secret = "fictional-local-credential"
     db_path = tmp_path / "cache.sqlite3"
     seen_if_none_match: list[str | None] = []
     seen_if_modified_since: list[str | None] = []
@@ -230,7 +230,11 @@ async def test_conditional_etag_cache_and_304_not_modified(tmp_path: Path) -> No
             return httpx.Response(304, headers={"ETag": '"etag-v1"'})
         return httpx.Response(
             200,
-            json={"full_name": "acme/widget", "stargazers_count": 99},
+            json={
+                "full_name": "acme/widget",
+                "stargazers_count": 99,
+                "metadata": {"remarks": [f"prefix {secret} suffix"]},
+            },
             headers={
                 "ETag": '"etag-v1"',
                 "Last-Modified": "Thu, 01 Jan 2026 00:00:00 GMT",
@@ -244,11 +248,12 @@ async def test_conditional_etag_cache_and_304_not_modified(tmp_path: Path) -> No
             first = await client.get_json("/repos/acme/widget")
             assert first.from_cache is False
             assert first.data["stargazers_count"] == 99
+            assert first.data["metadata"] == {"remarks": ["prefix [REDACTED] suffix"]}
 
             second = await client.get_json("/repos/acme/widget")
             assert second.from_cache is True
             assert second.status_code == 200
-            assert second.data["stargazers_count"] == 99
+            assert second.data == first.data
             assert client.cache_hits == 1
 
         # Verify http_cache table has no auth headers or token

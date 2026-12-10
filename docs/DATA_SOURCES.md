@@ -1,78 +1,42 @@
-# Data Sources & Licensing Policy
+# Data sources and handling
 
-This document records the primary and supplementary data sources evaluated for `ripot`, their licenses, technical scope, known limitations, and strict usage boundaries.
+RIPOT uses public GitHub evidence for local contribution triage. Public access alone does not establish the rights to redistribute records, train on them, or use them commercially. Rights in an issue or comment can differ from the source code license. Repository owners can change visibility or remove content after collection. Keep raw and processed rows local pending a rights and privacy review.
 
----
+## Handling by stage
 
-## Untrusted Data & Security Boundaries
-
-All external repository content (issue titles/bodies, comments, PR descriptions, `CONTRIBUTING.md`, timeline events, and third-party dataset text) is **untrusted external data**:
-
-- Text is normalized and bounded via `sanitize_text` / `sanitize_optional_text` (stripping control characters and bounding length).
-- Never execute shell snippets, workflows, or instructions found inside collected repositories.
-- Dataset manifests (`data/manifests/*.json`) store **only** aggregate counts, repository lists, schema version, timestamps, and processed file SHA-256 digests—never raw external text or API tokens.
-
----
-
-## Source A: GitHub REST & GraphQL APIs (Primary)
-
-- **Role**: Primary ground-truth source for contribution readiness triage.
-- **Collection Mechanism**: Read-only `ripot collect` (`GitHubClient` + `GitHubCollector` + `SQLiteStore`), using conditional HTTP caching (`ETag` / `Last-Modified` -> `304 Not Modified`), rate-limit header awareness, exponential backoff on secondary limits, and resumable collection runs.
-- **Signals Collected**:
-  - Repository metadata (`/repos/{owner}/{repo}`), including `has_issues`, `is_fork`, `parent`, `license`, and `CONTRIBUTING.md` policy files.
-  - Issues (`/repos/{owner}/{repo}/issues`, strictly filtering out pull requests returned on `/issues`).
-  - Issue comments (`/issues/{n}/comments`) and timeline events (`/issues/{n}/timeline`) for cross-references, assignments, and closures.
-  - Related pull requests (`/pulls/{m}`) and optional read-only GraphQL `closingIssuesReferences`.
-- **Strengths**: Captures live open/closed state, timeline events, assignee state, and repository contribution rules at an explicit `observed_at` timestamp.
-
----
-
-## Source B: GH Archive (`https://www.gharchive.org/`)
-
-- **Role**: Bounded supplementary event discovery and activity sampling.
-- **Format & Endpoint**: Hourly compressed NDJSON event streams at `https://data.gharchive.org/{YYYY-MM-DD-H}.json.gz`.
-- **Licensing & Attribution**:
-  - GH Archive tooling/code: **MIT**.
-  - GH Archive website documentation: **CC-BY-4.0**.
-  - Underlying event payloads: public GitHub timeline events subject to GitHub Terms of Service.
-- **Usage Policy (Strict Bounded Sampling)**:
-  - `ripot dataset fetch-gharchive` streams `.json.gz` bytes incrementally and stops immediately at `--limit` (default `200`).
-  - **Never** download unbounded multi-day/monthly bulk archives (respecting the tight local disk budget).
-  - Retains only relevant event types: `IssuesEvent`, `IssueCommentEvent`, `PullRequestEvent`, `PullRequestReviewCommentEvent`.
-- **Limitations**:
-  - Public event stream records lack full PR diffs, complete issue timelines, historical cross-references, and `CONTRIBUTING.md` policies.
-  - Every sampled record is marked `requires_api_enrichment=True` and must be enriched via Source A (GitHub APIs) before triage labelling.
-
----
-
-## Source C: `princeton-nlp/SWE-bench`
-
-- **Role**: Supplementary **semantic issue–PR matching** only.
-- **License**: **MIT**.
-- **Scale & Scope**: 21,527 rows across 12 Python repositories.
-- **Adapter**: `SWEBenchSemanticPair` and `parse_swebench_record` in `src/ripot/discovery/sources.py`, which always set `semantic_matching_only=True` and never emit `ACTIONABLE`.
-- **Limitations & Explicit Restriction**:
-  - **NOT** a contribution availability dataset: every SWE-bench instance is a historical, already-resolved bug with a known fix patch.
-  - Does not contain live open-issue state, claim comments, `CONTRIBUTING.md` restrictions, or competing open PRs.
-  - Must never be used to label issues as `ACTIONABLE`.
-
----
-
-## Source D: Hugging Face Datasets Reviewed
-
-### Accepted (Semantic Matching Only)
-
-| Dataset | License | Scale | Permitted Use |
-| --- | --- | --- | --- |
-| `nebius/SWE-rebench-V2-PRs` | `cc-by-4.0` | 126,300 PRs across 17+ languages | Supplementary semantic issue–PR matching / multilingual PR linkage only (not contribution availability). |
-
-### Rejected
-
-| Dataset | Rejection Reason |
+| Stage | Boundary and retained data |
 | --- | --- |
-| `SWE-bench/SWE-smith` | Synthetic tasks/bugs rather than organic contributor-facing issue and PR interactions. |
-| `sharjeelyunus/github-issues-dataset` | ML-imputed priority/severity labels; lacks PR linkage and contribution availability ground truth. |
-| `25b3nk/github-issues` | Undefined license and no contribution triage annotations. |
-| `Rami/multi-label-class-github-issues-text-classification` | Unlicensed and restricted to a single repository. |
-| `lewtun/github-issues` | Unlicensed educational/tutorial subset unsuitable for production training or evaluation. |
-| `bigcode/the-stack-github-issues` | Auto-gated dataset containing mixed per-repository licenses requiring complex license filtering without contribution-readiness labels. |
+| Incoming responses | Treat repository content as untrusted data. Scrub recognizable credentials and sensitive JSON fields, and keep authorization headers out of stored records. Redact decoded contribution policy text before storage. |
+| Raw and cache storage | SQLite retains redacted response snapshots for provenance and HTTP validation. Remove structured profile email, avatar and gravatar fields. Keep source URLs and stable evidence identifiers. Drop cache validators and continuation URLs that contain recognized sensitive material. GH Archive saves a bounded event projection and omits actor logins. |
+| Normalized evidence | Scrub credential patterns and control characters before truncation. Public authors, assignees and timeline actors can support decisions about claims, competing work and maintainer policy. These account identifiers remain personal data. |
+| Local export and import | Scrub structured JSONL at read and write boundaries. Validation diagnoses malformed rows by line without printing the input. New manifests record a file basename, aggregate counts, repository names and a digest. Review them before publishing. |
+| Model input | Carry normalized evidence as data with identifiers and source references for checking citations. Check source rights, privacy and provider terms before sending any records to an external provider. |
+| Training | Record source, permissions, label provenance and split. Keep semantic matching pairs, weak labels, teacher outputs and independently human-verified labels separate. Historical fixes do not establish that an issue is available today. |
+| Logs and evaluation | Prefer bounded diagnostics and aggregates. Keep row-level predictions, rationales, prompts and evaluation artifacts local. They may include identifying text or links even after redaction. |
+
+Credential redaction covers common GitHub, Hugging Face, OpenAI, Anthropic, Groq, AWS and PEM key patterns, recognized secret fields, and credentials in URLs. Callers can supply an active runtime credential for literal redaction. Automated redaction can miss unknown formats, arbitrary encodings, values split across fields, attachments, or personal information in prose. It may also remove benign text resembling a credential. Inspect derivatives before sharing and regenerate them after removing affected source records.
+
+## Retention and deletion
+
+Use an access-restricted directory for the SQLite database and its WAL and SHM sidecars, archive projections, JSONL exports and experiment output. Restrict access before collection, for example with a private directory and a 077 umask on a shared Linux machine. Retain raw records only while needed to audit or reproduce the collection.
+
+Use a fresh database after upgrading from a version that could retain private or unredacted evidence. Quarantine older databases, sidecars, exports and backups until their provenance and contents have been reviewed. Read-time redaction does not erase old bytes. When deleting data you no longer need, stop collectors and close all database connections, then remove the database, sidecars and related copies under your control. File deletion does not securely erase underlying SSD blocks or remote snapshots. Revoke or rotate any exposed credential before handling copies.
+
+## Source decisions
+
+For a new source or revision, record its publisher, URL, revision, capture time, upstream repositories, license and terms, attribution, privacy review and label provenance. Leave sources with unclear rights out of redistribution and proposed public training datasets pending review. Hugging Face access is also governed by its [Terms of Service](https://huggingface.co/terms-of-service).
+
+| Source and publisher | Provenance and fit for RIPOT | Rights, attribution and review |
+| --- | --- | --- |
+| GitHub REST and GraphQL, GitHub and repository contributors | Repository policies, issues, comments, timeline events and related PRs. Use current public-repository snapshots for local triage. | API terms and acceptable-use rules govern collection. The original contributors and applicable grants determine reuse rights. Cite canonical sources and review rights, personal information and applicable terms before redistribution, training or commercial use. [GitHub Terms, sections D and H](https://docs.github.com/en/site-policy/github-terms/github-terms-of-service), [Acceptable Use Policies](https://docs.github.com/en/site-policy/acceptable-use-policies/github-acceptable-use-policies) |
+| GH Archive, Ilya Grigorik | Hourly GitHub public event streams. Retain a bounded projection for discovery and enrich it via GitHub before labeling. | Tooling is MIT and site content CC BY 4.0. Preserve notices or credit the publisher and license when reusing the corresponding material. GitHub event payloads can identify people and have no verified blanket training or redistribution grant. [Project license and documentation](https://github.com/igrigorik/gharchive.org), [Event formats](https://www.gharchive.org/) |
+| princeton-nlp/SWE-bench, SWE-bench authors | Historical issue–PR links from 12 Python repositories. The card reports 2,294 test instances and 21,527 rows across splits. Supplementary semantic matching only. | The project repository has an MIT license. The inspected Hub artifact has no separate declared license or file. Cite the paper and preserve applicable notices. Establish rights for the artifact and underlying issues and patches before redistribution, training or commercial use. [Dataset card](https://huggingface.co/datasets/princeton-nlp/SWE-bench), [Project license](https://github.com/SWE-bench/SWE-bench/blob/main/LICENSE) |
+| nebius/SWE-rebench-V2-PRs, Nebius | Multilingual historical GitHub PR links and patches. The card reports about 126k rows. Consider for supplementary semantic linkage only. | Publisher declares CC BY 4.0. Where the grant applies, adaptation and commercial use are permitted with attribution, a license link and indication of changes. Source repositories have per-row licenses and the text can identify people. Review rights and privacy before redistribution or training. [Dataset card](https://huggingface.co/datasets/nebius/SWE-rebench-V2-PRs), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| SWE-bench/SWE-smith, SWE-bench authors | Synthetic bug tasks derived from real repository code. Excluded from contribution-availability research. | The card declares MIT. Preserve license and copyright notices for covered material and check inherited code rights, provenance and privacy before training, redistribution or commercial use. [Dataset card](https://huggingface.co/datasets/SWE-bench/SWE-smith) |
+| sharjeelyunus/github-issues-dataset, sharjeelyunus | GitHub issue text with priority and severity fields. Excluded because the fields do not establish contribution availability or competing PRs. | Uploader declares MIT. This does not establish rights in issue text. Check notices, provenance and contributor privacy before training, redistribution or commercial use. [Dataset card](https://huggingface.co/datasets/sharjeelyunus/github-issues-dataset) |
+| 25b3nk/github-issues, 25b3nk | Educational GitHub issue/PR dataset associated with the Hugging Face Datasets repository according to its card. Excluded from triage datasets. | No verified dataset license or attribution instructions. Training, redistribution and commercial use unverified. Issue bodies can include identifying information. [Dataset card](https://huggingface.co/datasets/25b3nk/github-issues) |
+| Rami/multi-label-class-github-issues-text-classification, Rami | GitHub issue text and labels referencing PyTorch Lightning. Excluded because issue labels do not establish contribution availability. | No verified dataset license or attribution terms. Review upstream provenance and author privacy. Training, redistribution and commercial use unverified. [Dataset card](https://huggingface.co/datasets/Rami/multi-label-class-github-issues-text-classification) |
+| lewtun/github-issues, Lewis Tunstall | Educational issue/PR subset from the Hugging Face Datasets repository. Excluded from triage datasets. | No verified dataset license or attribution grant. Training, redistribution and commercial use unverified. Issue/PR text can identify contributors. [Dataset card](https://huggingface.co/datasets/lewtun/github-issues) |
+| bigcode/the-stack-github-issues, BigCode | Gated GitHub issue dataset. Excluded because it lacks contribution-availability labels and requires record-level review. | Access terms require original-license compliance, maintenance of validated removal requests and downstream terms for sharing. Access does not establish a dataset-wide training or commercial-use grant. [Dataset card and terms](https://huggingface.co/datasets/bigcode/the-stack-github-issues) |
+
+Record-level rights and privacy review of the collected datasets has not been completed. The repository distributes aggregate manifests and synthetic test fixtures. It does not distribute collected rows.
