@@ -64,7 +64,7 @@ def _make_sample(
         issue_state="open",
         author_login="alice",
         created_at="2026-01-01T00:00:00Z",
-        updated_at="2026-01-05T00:00:00Z",
+        updated_at="2026-01-01T00:00:00Z",
         observed_at=observed_at,
         html_url=f"https://github.com/{repo_full_name}/issues/{issue_number}",
         evidence=ev,
@@ -171,7 +171,8 @@ def test_strip_future_events_filters_future_evidence_and_prs_without_mutation() 
 
     assert [item.id for item in cleaned.evidence] == ["repo_metadata", "comment_past"]
     assert [pr.number for pr in cleaned.related_prs] == [9]
-    assert cleaned.target.evidence_ids == ["repo_metadata"]
+    assert cleaned.target.evidence_ids == []
+    assert cleaned.target.status is None
     # Input sample remains unmodified.
     assert len(sample.evidence) == 5
     assert len(sample.related_prs) == 3
@@ -287,3 +288,118 @@ def test_verify_no_leakage_catches_intentional_leakage() -> None:
     pr_report = verify_no_leakage(bad_pr)
     assert not pr_report.passed
     assert "shared/repo#42" in pr_report.overlapping_prs
+
+
+@pytest.mark.parametrize("observed_at", ["", "not-a-date", "2026-01-10", "2026-01-10T00:00:00"])
+def test_split_rejects_ambiguous_observation_time(observed_at: str) -> None:
+    sample = _make_sample(observed_at=observed_at)
+    with pytest.raises(ValueError, match="observation"):
+        build_leakage_free_splits([sample])
+
+
+def test_temporal_filter_excludes_edited_comment_and_invalidates_target() -> None:
+    sample = _make_sample()
+    sample.evidence.append(
+        EvidenceItem(
+            id="edit",
+            kind="comment",
+            source_ref="https://github.com/acme/demo/issues/1#issuecomment-1",
+            text="Edited comment",
+            created_at="2026-01-02T00:00:00Z",
+            metadata={"updated_at": "2026-02-02T00:00:00Z"},
+        )
+    )
+    sample.target.evidence_ids.append("edit")
+    cleaned = strip_future_events(sample)
+    assert "edit" not in {item.id for item in cleaned.evidence}
+    assert cleaned.target.status is None
+    assert cleaned.target.recommend is None
+
+
+def test_group_intervals_cannot_straddle_chronological_splits() -> None:
+    early = _make_sample(repo_full_name="a/one", observed_at="2026-01-02T00:00:00Z")
+    middle = _make_sample(
+        repo_full_name="b/one", repo_family="b", observed_at="2026-01-05T00:00:00Z"
+    )
+    late = _make_sample(repo_full_name="a/two", observed_at="2026-01-07T00:00:00Z")
+
+    overlapping = SplitAssignment(train=[middle], val=[early, late])
+    assert not verify_no_leakage(overlapping).passed
+    grouped = build_leakage_free_splits([early, middle, late])
+    assert [sample.sample_id for sample in grouped.train] == [
+        early.sample_id,
+        middle.sample_id,
+        late.sample_id,
+    ]
+    assert not grouped.val
+    assert grouped.temporal_partition_warning
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"updated_at": "2026-02-01T00:00:00Z"},
+        {"closed_at": "2026-02-01T00:00:00Z", "issue_state": "closed"},
+        {"updated_at": ""},
+    ],
+)
+def test_unreliable_issue_state_is_refused(changes: dict[str, str]) -> None:
+    sample = _make_sample().model_copy(update=changes)
+    with pytest.raises(ValueError, match="Issue"):
+        strip_future_events(sample)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"updated_at": "2026-02-01T00:00:00Z"},
+        {"closed_at": "bad-date"},
+        {"merged": True},
+        {"captured_at": "2026-02-01T00:00:00Z"},
+    ],
+)
+def test_unreliable_pr_state_removes_cross_repo_pr_evidence(changes: dict[str, object]) -> None:
+    related_pr = PullRequestRef(
+        number=9,
+        repo_full_name="related/repo",
+        title="Issue fix",
+        state="open",
+        created_at="2026-01-03T00:00:00Z",
+        html_url="https://github.com/related/repo/pull/9",
+    ).model_copy(update=changes)
+    sample = _make_sample(
+        related_prs=[related_pr],
+        target_evidence_ids=["timeline"],
+        evidence=[
+            EvidenceItem(
+                id="timeline",
+                kind="timeline_event",
+                source_ref="https://api.github.com/repos/acme/demo/issues/1/timeline",
+                created_at="2026-01-03T00:00:00Z",
+                text="Linked pull request",
+                metadata={
+                    "source_type": "pull_request",
+                    "source_repo": "related/repo",
+                    "source_number": 9,
+                },
+            )
+        ],
+    )
+    clean = strip_future_events(sample)
+    assert not clean.related_prs
+    assert not clean.evidence
+    assert clean.target.status is None
+
+
+def test_out_of_window_policy_does_not_leak_restrictions() -> None:
+    sample = _make_sample()
+    sample.contribution_policy = ContributionPolicy(
+        has_contributing_file=True,
+        summary="New policy",
+        restrictions_detected=["maintainer_only"],
+        captured_at="2026-02-02T00:00:00Z",
+    )
+    clean = strip_future_events(sample)
+    assert not clean.contribution_policy.restrictions_detected
+    assert not clean.completeness.contributing_checked
+    assert clean.target.status is None

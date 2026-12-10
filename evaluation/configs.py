@@ -53,7 +53,7 @@ EXPERIMENT_REGISTRY: dict[str, ExperimentConfig] = {
         title="Classical ML (TF-IDF + Structured Features)",
         description=(
             "CPU-safe scikit-learn LogisticRegression trained strictly on the train split "
-            "using TF-IDF text and leakage-free structured issue/PR features."
+            "using TF-IDF text and temporally screened structured issue/PR features."
         ),
         baseline_kind="classical_ml",
         model_name=None,

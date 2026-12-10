@@ -1,8 +1,7 @@
-"""Leakage-free SFT dataset preparation and assistant-only loss masking."""
+"""Temporally screened SFT dataset preparation and assistant-only loss masking."""
 
 from __future__ import annotations
 
-import json
 from collections import Counter
 from collections.abc import Sequence
 from typing import Literal
@@ -16,8 +15,9 @@ from evaluation.splits import (
     verify_no_leakage,
 )
 from ripot.datasets.schema import ClassificationLabel, DatasetSample, ReviewStatus
-from ripot.inference.prompts import build_evidence_messages
-from ripot.verification.guards import strip_future_events
+from ripot.github.sanitizer import sanitize_text, scrub_secrets
+from ripot.inference.prompts import build_evidence_messages, serialize_chat_json
+from ripot.verification.guards import TemporalEvidenceError, research_sample, unambiguous_pr_numbers
 from training.config import TrainingConfig
 
 
@@ -66,7 +66,7 @@ def _is_teacher_distilled(sample: DatasetSample) -> bool:
     rule_version = (sample.provenance.weak_label_rule_version or "").strip().lower()
     return (
         sample.provenance.review_status == "weakly_labelled"
-        and ("teacher" in rule_version)
+        and rule_version.startswith("teacher_distilled_")
         and sample.target.status is not None
         and sample.target.recommend is not None
     )
@@ -79,17 +79,17 @@ def _build_target_json(sample: DatasetSample) -> str:
     recommend = (sample.target.status == ClassificationLabel.ACTIONABLE) and bool(
         sample.target.recommend
     )
-    payload = {
+    payload: dict[str, object] = {
         "status": sample.target.status.value,
         "secondary_conditions": [cond.value for cond in sample.target.secondary_conditions],
         "recommend": recommend,
         "confidence": 1.0,
         "evidence_ids": list(sample.target.evidence_ids),
-        "retrieved_pr_numbers": [pr.number for pr in sample.related_prs],
+        "retrieved_pr_numbers": unambiguous_pr_numbers(sample.related_prs),
         "abstained": abstained,
-        "rationale": sample.provenance.notes or "",
+        "rationale": sanitize_text(scrub_secrets(sample.provenance.notes or ""), max_length=2_000),
     }
-    return json.dumps(payload, ensure_ascii=False)
+    return serialize_chat_json(payload)
 
 
 def _format_sft_example(
@@ -98,7 +98,7 @@ def _format_sft_example(
     split: Literal["train", "val"],
     assistant_only_loss: bool,
 ) -> SFTExample:
-    clean = strip_future_events(sample)
+    clean = sample
     prompt_messages = build_evidence_messages(clean)
     target_json = _build_target_json(clean)
     messages = [*prompt_messages, {"role": "assistant", "content": target_json}]
@@ -118,7 +118,7 @@ def prepare_sft_dataset(
     config: TrainingConfig,
     split_assignment: SplitAssignment | None = None,
 ) -> PreparedSFTDataset:
-    """Prepare leakage-free ``train`` and ``val`` SFT examples, never including ``test``.
+    """Prepare temporally screened train and validation SFT examples, excluding test rows.
 
     By default, only ``human_verified`` samples are included. When
     ``config.allow_teacher_distilled=True``, samples tagged with a teacher-distilled
@@ -127,56 +127,47 @@ def prepare_sft_dataset(
     """
     excluded: Counter[str] = Counter()
 
+    def accept(sample: DatasetSample, *, allow_teacher: bool) -> DatasetSample | None:
+        if not (_is_human_verified(sample) or (allow_teacher and _is_teacher_distilled(sample))):
+            excluded[sample.provenance.review_status] += 1
+            return None
+        try:
+            return research_sample(sample)
+        except TemporalEvidenceError:
+            excluded["temporal_or_stale_target"] += 1
+            return None
+
     if split_assignment is not None:
         verify_no_leakage(split_assignment, raise_on_error=True)
         excluded["test_split"] += len(split_assignment.test)
 
-        train_candidates: list[DatasetSample] = []
-        for sample in split_assignment.train:
-            if _is_human_verified(sample) or (
-                config.allow_teacher_distilled and _is_teacher_distilled(sample)
-            ):
-                train_candidates.append(sample)
-            else:
-                excluded[sample.provenance.review_status] += 1
-
-        val_candidates: list[DatasetSample] = []
-        for sample in split_assignment.val:
-            if _is_human_verified(sample):
-                val_candidates.append(sample)
-            else:
-                excluded[sample.provenance.review_status] += 1
-
         effective_assignment = SplitAssignment(
-            train=[strip_future_events(s) for s in train_candidates],
-            val=[strip_future_events(s) for s in val_candidates],
-            test=[],
+            train=[
+                clean
+                for sample in split_assignment.train
+                if (clean := accept(sample, allow_teacher=config.allow_teacher_distilled))
+                is not None
+            ],
+            val=[
+                clean
+                for sample in split_assignment.val
+                if (clean := accept(sample, allow_teacher=False)) is not None
+            ],
             group_ids=dict(split_assignment.group_ids),
+            temporal_partition_warning=split_assignment.temporal_partition_warning,
         )
         leakage_report = verify_no_leakage(effective_assignment, raise_on_error=True)
     else:
-        verified_samples: list[DatasetSample] = []
-        teacher_samples: list[DatasetSample] = []
+        eligible: list[DatasetSample] = []
         for sample in samples:
-            if _is_human_verified(sample):
-                verified_samples.append(sample)
-            elif config.allow_teacher_distilled and _is_teacher_distilled(sample):
-                teacher_samples.append(sample)
-            else:
-                excluded[sample.provenance.review_status] += 1
-
-        splits = build_leakage_free_splits(verified_samples, strip_future=True)
+            clean = accept(sample, allow_teacher=config.allow_teacher_distilled)
+            if clean is not None:
+                eligible.append(clean)
+        splits = build_leakage_free_splits(eligible, strip_future=False)
         excluded["test_split"] += len(splits.test)
-
-        train_candidates = list(splits.train)
-        if teacher_samples:
-            train_candidates.extend(strip_future_events(s) for s in teacher_samples)
-
-        effective_assignment = SplitAssignment(
-            train=train_candidates,
-            val=list(splits.val),
-            test=list(splits.test),
-            group_ids=dict(splits.group_ids),
+        excluded["weakly_labelled"] += sum(_is_teacher_distilled(s) for s in splits.val)
+        effective_assignment = splits.model_copy(
+            update={"val": [sample for sample in splits.val if _is_human_verified(sample)]}
         )
         leakage_report = verify_no_leakage(effective_assignment, raise_on_error=True)
 

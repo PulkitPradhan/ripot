@@ -1,10 +1,15 @@
 # Evaluation Protocol & Benchmark Methodology
 
-This document defines the evaluation methodology, leakage-prevention guarantees, metric definitions, error-attribution protocol, and experiment progression for `ripot`.
+This document defines the evaluation methodology, temporal evidence checks, metric definitions, error-attribution protocol, and experiment progression for `ripot`.
 
 ---
 
 ## 1. Ground-Truth Hygiene & Teacher-Distillation Separation
+
+Human-verified performance, teacher and trained-model benchmarks, and quantified
+model-level robustness are **NOT EVALUATED** for this release. The tracked December 2,
+2026 manifest records 420 weakly labelled rows from 12 repositories and 11 repository
+families. It records zero human-verified rows and establishes corpus size only.
 
 Every `DatasetSample` carries an explicit `provenance.review_status` (`unlabelled`, `weakly_labelled`, `human_verified`, `disputed`).
 
@@ -18,37 +23,59 @@ Every `DatasetSample` carries an explicit `provenance.review_status` (`unlabelle
 
 ---
 
-## 2. Leakage Prevention & Temporal Partitioning
+## 2. Temporal Provenance and Partitioning
 
-Repository triage models can suffer severe evaluation leakage across forks, same-organization repositories, shared pull requests, and future timeline events. `evaluation/splits.py` and `src/ripot/verification/guards.py` enforce three complementary guards:
+The SQLite collector retains the latest versions of API records and assembles issues, PRs,
+comments, and policies fetched at different times. The exported dataset marks these joins
+`temporal_provenance: "retrospective"`. Older rows default to `"unknown"`.
+The dataset CLI still supports reviewing and weakly labelling these rows for current triage.
+Recheck the live issue and maintainer guidance before acting. Historical benchmarking, SFT,
+and the generative verifier require `"point_in_time"` evidence.
 
-### 2.1 Future-Event Guard (`strip_future_events`)
+### Supplying point-in-time data
 
-- Every sample has an explicit `observed_at` ISO-8601 snapshot timestamp.
-- Before any baseline, feature extractor, or verifier sees a sample, `strip_future_events(sample)` returns a deep copy removing:
-  1. Any `related_prs` entry whose `created_at` or `merged_at` is strictly after `sample.observed_at`.
-  2. Any `evidence` item whose `created_at` is strictly after `sample.observed_at`, plus any `pull_request` / `timeline_event` evidence tied to a stripped future PR.
-  3. Any `target.evidence_ids` referencing stripped items (preserving `DatasetSample` invariants).
-- `DeterministicRuleClassifier` and `ClassicalMLBaseline` invoke `strip_future_events(sample)` on every input sample in both training and inference paths.
+Supply a local JSONL of `DatasetSample` records with `ripot eval --input snapshots.jsonl
+--strict-verified --split val`. Each row must come from a versioned capture of the exact
+content and state available at its recorded `observed_at` cutoff. Capture issue title, body,
+state, assignment and labels, comments and their revisions, linked PR state, and the
+contribution policy version. Keep the collection manifest and trustworthy version or capture
+timestamps alongside the export. Use offset-aware ISO timestamps, such as
+`2026-01-10T12:00:00Z`. Where known, include evidence and PR `updated_at` and
+`captured_at`, PR `closed_at` and `merged_at`, and policy `captured_at`.
+Mark `temporal_provenance: "point_in_time"` only when the capture supports that claim.
+The field records the supplier's assertion. RIPOT cannot authenticate the capture or
+infer older text, state, or labels from current API records.
 
-### 2.2 Union-Find Grouping (`build_leakage_free_splits`)
+Reviewers should label the frozen evidence and cite its IDs. Annotation can happen
+after capture, and the annotation must use the captured evidence alone. Temporal filtering
+rejects unusable issue timestamps, removes unknown or out-of-window evidence, clears
+targets that reference removed evidence, and marks lost completeness. Benchmark and
+SFT exclude snapshots whose evidence changed when filtered. Reports record exclusion
+counts. If no usable data or required split remains, the benchmark reports **NOT EVALUATED**.
 
-Samples are clustered via Union-Find across **all** of:
-- `repo_family` (normalizing forks and same-organization repositories into one family),
-- `(repo_full_name, issue_number)` and `(pr.repo_full_name, pr.number)` for all `related_prs`,
-- `closing_issue_numbers` on linked PRs, and
-- `timeline_event` cross-references (`source_repo`, `source_number`).
+### Grouped time splits
 
-Because connected components are never split, neither forks/same-org repositories nor cross-referenced/duplicate issues and shared PRs can ever span `train`, `val`, and `test`.
+Union-find connects known repository families, repositories, issue identities, linked PRs,
+closing references and timeline references. Overlapping or tied observation intervals
+are kept in the same block. A later split must start strictly after every earlier split
+ends. When grouping and time leave too few independent blocks, splits can be empty.
+Ratios are targets. The verifier checks temporal ordering and exact known linkage for
+caller-supplied splits too. Unrecorded cross-references, aliases and semantic near-duplicates
+remain possible. Review semantically related issues before treating a split as independent.
 
-### 2.3 Chronological Group Ordering & Verification (`verify_no_leakage`)
+Keep development and hyperparameter selection on validation. Freeze the rules, model,
+data and procedure before opening a held-out test report. `--split all` is a diagnostic
+available for the fixed rules baseline. It does not measure held-out performance.
 
-- Connected groups are sorted chronologically by `(max(observed_at), min(observed_at), min(sample_id))` so older groups are assigned toward `train` and newer groups toward `val` and `test` (targeting `0.70 / 0.15 / 0.15`).
-- `verify_no_leakage(splits)` asserts zero cross-split overlap of:
-  1. `sample_id`,
-  2. `repo_family`,
-  3. linked PRs (`repo#pr_number`), and
-  4. cross-referenced issue/PR numbers.
+### Evidence passed to the generative verifier
+
+The verifier passes a size-bounded JSON object in the user role and keeps annotation
+fields out of model inputs. It validates output shape, evidence membership and unambiguous
+PR numbers after generation. Actionable predictions additionally pass deterministic
+blocker and completeness checks. Invalid or insufficient results abstain.
+Citation validation checks whether an ID belongs to the sample. A cited item can still
+fail to support the model's explanation. Model-level prompt-injection resistance is
+**NOT EVALUATED**. The release audit used CPU-only fixtures.
 
 ---
 
@@ -65,7 +92,7 @@ Implemented deterministically in `evaluation/metrics/classification.py` and `eva
 - **Competing PR Detection F1**: Binary F1 on `ClassificationLabel.EXISTING_FIX_PR`.
 - **Precision@5 & Precision@10**: Precision among the top `min(K, N)` predictions ranked descending by recommendation confidence (`pred.confidence` for non-abstained `recommend=True`, `1 - pred.confidence` for non-abstained `recommend=False`, `0.0` for abstained).
 - **Macro F1 & Per-Class Breakdown**: Macro F1 across all 7 `ClassificationLabel` values (`macro_f1`), macro F1 across present classes (`macro_f1_present`), per-class precision/recall/F1/support, and full 7×7 `confusion_matrix`.
-- **Bootstrap 95% Confidence Intervals**: Seeded (`seed=42`, `n_bootstrap=1000`) percentile 95% CIs for `recommendation_precision`, `opportunity_recall`, and `macro_f1`.
+- **Bootstrap 95% Confidence Intervals**: Seeded (`seed=42`, `n_bootstrap=1000`) percentile 95% CIs for `recommendation_precision`, `opportunity_recall`, and `macro_f1`. These row-level intervals describe the evaluated sample and may understate dependence within repository families.
 
 ### 3.2 Abstention & Selective Coverage Accounting
 
@@ -126,7 +153,7 @@ Attempting to invoke `E03`–`E07` in Phase 1 exits non-zero via `ExperimentGate
 
 ## 6. Hard-Example Mining & Iterative Error-Analysis Workflow
 
-1. **Run CPU Baselines**: Execute `ripot eval --baseline rules` and `ripot eval --baseline classical-ml` on `val` (never tuning on `test`).
+1. **Run CPU baselines** with eligible snapshots using `ripot eval --input snapshots.jsonl --strict-verified --baseline rules --split val` and repeat with `--baseline classical-ml`.
 2. **Inspect Confusion Matrix & Attribution**: Identify dominant off-diagonal pairs (e.g., `ACTIONABLE` vs `EXISTING_FIX_PR`, `CLAIMED` vs `NEEDS_INVESTIGATION`) and inspect `retrieval_vs_classification_failures`.
 3. **Mine Hard Examples**: Collect misclassified or low-margin samples from `train` / `val` featuring:
    - Abandoned claims vs still-listed assignees (`conflicting_claim_signal`),

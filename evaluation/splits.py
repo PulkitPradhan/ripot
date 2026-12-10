@@ -1,15 +1,20 @@
-"""Leakage-free dataset splitting and cross-split verification."""
+"""Temporally ordered dataset splitting and cross-split verification."""
 
 from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import datetime
+from math import isfinite
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from ripot.datasets.schema import DatasetSample
-from ripot.verification.guards import parse_iso_datetime, strip_future_events
+from ripot.verification.guards import (
+    TemporalEvidenceError,
+    observation_cutoff,
+    strip_future_events,
+)
 
 __all__ = [
     "LeakageCheckReport",
@@ -21,7 +26,7 @@ __all__ = [
 
 
 class SplitAssignment(BaseModel):
-    """Leakage-free train/validation/test partition of ``DatasetSample`` objects."""
+    """Temporally ordered train/validation/test partition of ``DatasetSample`` objects."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -29,6 +34,7 @@ class SplitAssignment(BaseModel):
     val: list[DatasetSample] = Field(default_factory=list)
     test: list[DatasetSample] = Field(default_factory=list)
     group_ids: dict[str, str] = Field(default_factory=dict)
+    temporal_partition_warning: str | None = None
 
 
 class LeakageCheckReport(BaseModel):
@@ -40,8 +46,10 @@ class LeakageCheckReport(BaseModel):
     errors: list[str] = Field(default_factory=list)
     overlapping_sample_ids: list[str] = Field(default_factory=list)
     overlapping_repo_families: list[str] = Field(default_factory=list)
+    overlapping_repositories: list[str] = Field(default_factory=list)
     overlapping_prs: list[str] = Field(default_factory=list)
     overlapping_cross_refs: list[str] = Field(default_factory=list)
+    temporal_partition_warning: str | None = None
 
 
 class _UnionFind:
@@ -71,6 +79,7 @@ def _extract_sample_link_keys(sample: DatasetSample) -> list[tuple[object, ...]]
     repo_lower = sample.repo_full_name.strip().lower()
     keys: list[tuple[object, ...]] = [
         ("family", sample.repo_family.strip().lower()),
+        ("repo", repo_lower),
         ("gh_ref", repo_lower, sample.issue_number),
     ]
     for pr in sample.related_prs:
@@ -94,11 +103,31 @@ def _extract_sample_link_keys(sample: DatasetSample) -> list[tuple[object, ...]]
     return keys
 
 
-def _sample_observed_dt(sample: DatasetSample) -> datetime:
-    parsed = parse_iso_datetime(sample.observed_at)
-    if parsed is None:
-        return datetime.min.replace(tzinfo=UTC)
-    return parsed
+def _chronological_blocks(
+    components: Sequence[list[DatasetSample]],
+) -> list[list[DatasetSample]]:
+    """Combine component intervals that admit no strict boundary between them."""
+    ordered = sorted(
+        (
+            sorted(members, key=lambda s: (observation_cutoff(s), s.sample_id))
+            for members in components
+        ),
+        key=lambda group: (observation_cutoff(group[0]), group[0].sample_id),
+    )
+    blocks: list[list[DatasetSample]] = []
+    latest: datetime | None = None
+    for members in ordered:
+        first, last = observation_cutoff(members[0]), observation_cutoff(members[-1])
+        if latest is not None and first <= latest:
+            blocks[-1].extend(members)
+            latest = max(latest, last)
+        else:
+            blocks.append(members)
+            latest = last
+    return [
+        sorted(block, key=lambda sample: (observation_cutoff(sample), sample.sample_id))
+        for block in blocks
+    ]
 
 
 def _partition_ordered_groups(
@@ -123,18 +152,6 @@ def _partition_ordered_groups(
             return ([], [0], [])
         return ([], [], [0])
 
-    if k == 2:
-        if train_ratio > 0 and val_ratio > 0 and test_ratio == 0:
-            return ([0], [1], [])
-        if train_ratio > 0 and test_ratio > 0 and val_ratio == 0:
-            return ([0], [], [1])
-        if train_ratio == 0 and val_ratio > 0 and test_ratio > 0:
-            return ([], [0], [1])
-        if train_ratio > 0:
-            return ([0], [1], []) if val_ratio >= test_ratio else ([0], [], [1])
-        return ([0, 1], [], [])
-
-    # Handle cases where one or more target ratios are 0.
     active_splits = [
         name
         for name, ratio in (("train", train_ratio), ("val", val_ratio), ("test", test_ratio))
@@ -148,6 +165,9 @@ def _partition_ordered_groups(
             indices if only == "val" else [],
             indices if only == "test" else [],
         )
+    if k == 2 and len(active_splits) == 3:
+        return ([0], [1], []) if val_ratio >= test_ratio else ([0], [], [1])
+
     if len(active_splits) == 2:
         first, second = active_splits
         first_ratio = train_ratio if first == "train" else val_ratio
@@ -215,7 +235,7 @@ def build_leakage_free_splits(
     test_ratio: float = 0.15,
     strip_future: bool = True,
 ) -> SplitAssignment:
-    """Partition ``samples`` into leakage-free train/val/test splits.
+    """Partition ``samples`` by known linkage and non-overlapping observation times.
 
     Uses Union-Find across ``repo_family``, shared ``related_prs``, closing issue
     references, and timeline cross-references so related issues/PRs or forks/same-org
@@ -227,7 +247,7 @@ def build_leakage_free_splits(
         ("val_ratio", val_ratio),
         ("test_ratio", test_ratio),
     ):
-        if ratio < 0.0 or ratio > 1.0:
+        if not isfinite(ratio) or ratio < 0.0 or ratio > 1.0:
             msg = f"{name} must be between 0.0 and 1.0, got {ratio}"
             raise ValueError(msg)
     if abs((train_ratio + val_ratio + test_ratio) - 1.0) > 1e-6:
@@ -261,18 +281,7 @@ def build_leakage_free_splits(
     for idx, sample in enumerate(samples):
         components[uf.find(idx)].append(sample)
 
-    ordered_groups: list[tuple[tuple[datetime, datetime, str], list[DatasetSample]]] = []
-    for members in components.values():
-        sorted_members = sorted(
-            members,
-            key=lambda s: (_sample_observed_dt(s), s.sample_id),
-        )
-        dts = [_sample_observed_dt(s) for s in sorted_members]
-        sort_key = (max(dts), min(dts), sorted_members[0].sample_id)
-        ordered_groups.append((sort_key, sorted_members))
-
-    ordered_groups.sort(key=lambda item: item[0])
-    group_lists = [grp for _, grp in ordered_groups]
+    group_lists = _chronological_blocks(list(components.values()))
 
     train_g, val_g, test_g = _partition_ordered_groups(
         group_lists,
@@ -297,11 +306,19 @@ def build_leakage_free_splits(
                 out.append(cleaned)
         return out
 
+    requested_splits = sum(ratio > 0 for ratio in (train_ratio, val_ratio, test_ratio))
+    warning = None
+    if len(group_lists) < requested_splits:
+        warning = (
+            "Too few disjoint observation intervals to populate all requested splits "
+            "while preserving repository and reference groups."
+        )
     assignment = SplitAssignment(
         train=_collect(train_g),
         val=_collect(val_g),
         test=_collect(test_g),
         group_ids=group_ids,
+        temporal_partition_warning=warning,
     )
     verify_no_leakage(assignment, raise_on_error=True)
     return assignment
@@ -315,20 +332,7 @@ def _split_pr_keys(sample: DatasetSample) -> set[str]:
 
 
 def _split_cross_ref_keys(sample: DatasetSample) -> set[str]:
-    repo_lower = sample.repo_full_name.strip().lower()
-    refs: set[str] = {f"{repo_lower}#{sample.issue_number}"}
-    for pr in sample.related_prs:
-        pr_repo = pr.repo_full_name.strip().lower()
-        refs.add(f"{pr_repo}#{pr.number}")
-        for closed_num in pr.closing_issue_numbers:
-            refs.add(f"{pr_repo}#{closed_num}")
-    for item in sample.evidence:
-        if item.kind == "timeline_event":
-            src_num = item.metadata.get("source_number")
-            if isinstance(src_num, int):
-                src_repo = str(item.metadata.get("source_repo") or repo_lower).strip().lower()
-                refs.add(f"{src_repo}#{src_num}")
-    return refs
+    return {f"{key[1]}#{key[2]}" for key in _extract_sample_link_keys(sample) if key[0] == "gh_ref"}
 
 
 def verify_no_leakage(
@@ -346,6 +350,7 @@ def verify_no_leakage(
     errors: list[str] = []
     sample_id_splits: dict[str, list[str]] = defaultdict(list)
     family_splits: dict[str, set[str]] = defaultdict(set)
+    repo_splits: dict[str, set[str]] = defaultdict(set)
     pr_splits: dict[str, set[str]] = defaultdict(set)
     xref_splits: dict[str, set[str]] = defaultdict(set)
 
@@ -353,10 +358,27 @@ def verify_no_leakage(
         for sample in items:
             sample_id_splits[sample.sample_id].append(split_name)
             family_splits[sample.repo_family.strip().lower()].add(split_name)
+            repo_splits[sample.repo_full_name.strip().lower()].add(split_name)
             for pr_key in _split_pr_keys(sample):
                 pr_splits[pr_key].add(split_name)
             for ref_key in _split_cross_ref_keys(sample):
                 xref_splits[ref_key].add(split_name)
+
+    previous_end: datetime | None = None
+    for split_name, items in split_map.items():
+        timestamps: list[datetime] = []
+        for sample in items:
+            try:
+                timestamps.append(observation_cutoff(sample))
+            except TemporalEvidenceError:
+                errors.append(f"Invalid observation timestamps in {split_name} split.")
+                break
+        if timestamps:
+            if previous_end is not None and min(timestamps) <= previous_end:
+                errors.append(f"Observation intervals overlap or are reversed at {split_name}.")
+            previous_end = (
+                max(timestamps) if previous_end is None else max(previous_end, *timestamps)
+            )
 
     overlapping_sample_ids = sorted(
         sid for sid, locations in sample_id_splits.items() if len(locations) > 1
@@ -370,6 +392,12 @@ def verify_no_leakage(
     if overlapping_repo_families:
         errors.append(
             f"Overlapping repo_family values across splits: {', '.join(overlapping_repo_families)}"
+        )
+
+    overlapping_repositories = sorted(repo for repo, locs in repo_splits.items() if len(locs) > 1)
+    if overlapping_repositories:
+        errors.append(
+            f"Overlapping repositories across splits: {', '.join(overlapping_repositories)}"
         )
 
     overlapping_prs = sorted(pr_key for pr_key, locs in pr_splits.items() if len(locs) > 1)
@@ -389,8 +417,10 @@ def verify_no_leakage(
         errors=errors,
         overlapping_sample_ids=overlapping_sample_ids,
         overlapping_repo_families=overlapping_repo_families,
+        overlapping_repositories=overlapping_repositories,
         overlapping_prs=overlapping_prs,
         overlapping_cross_refs=overlapping_cross_refs,
+        temporal_partition_warning=splits.temporal_partition_warning,
     )
     if raise_on_error and not report.passed:
         raise AssertionError("; ".join(report.errors))

@@ -78,6 +78,9 @@ def _render_report(report: BenchmarkReport, console: Console) -> None:
         f"{report.split_counts.get('test', 0)}",
     )
     overview.add_row("Ground Truth Kind", report.ground_truth_kind)
+    overview.add_row("Temporally Excluded", str(sum(report.temporal_exclusions.values())))
+    if report.leakage_check.temporal_partition_warning:
+        overview.add_row("Split Limitation", report.leakage_check.temporal_partition_warning)
     overview.add_row(
         "Leakage Check",
         "[green]PASSED[/green]" if report.leakage_check.passed else "[red]FAILED[/red]",
@@ -228,7 +231,7 @@ def eval_command(
         typer.Option(
             "--split",
             "-s",
-            help="Leakage-free evaluation split ('val', 'test', or 'all' for rules).",
+            help="Temporally ordered evaluation split ('val', 'test', or 'all' for rules).",
         ),
     ] = CliSplitChoice.VAL,
     allow_weak_labels: Annotated[
@@ -329,7 +332,6 @@ def eval_command(
                 )
                 raise typer.Exit(code=1)
             resolved_input = DEFAULT_CANDIDATES_PATH
-            effective_allow_weak = True
         else:
             err_console.print(
                 "[red]Error:[/red] Neither `data/processed/human_verified.jsonl` nor "
