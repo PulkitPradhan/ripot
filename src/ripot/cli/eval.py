@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
-import sys
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
@@ -35,19 +33,6 @@ class CliSplitChoice(StrEnum):
     VAL = "val"
     TEST = "test"
     ALL = "all"
-
-
-def _ensure_evaluation_on_path() -> None:
-    """Ensure the repository root containing `evaluation/` is importable for CLI scripts."""
-    if importlib.util.find_spec("evaluation") is not None:
-        return
-    repo_root = Path(__file__).resolve().parents[3]
-    for candidate in (Path.cwd(), repo_root):
-        if (candidate / "evaluation" / "__init__.py").is_file():
-            candidate_str = str(candidate)
-            if candidate_str not in sys.path:
-                sys.path.insert(0, candidate_str)
-            return
 
 
 def _render_report(report: BenchmarkReport, console: Console) -> None:
@@ -257,11 +242,10 @@ def eval_command(
         ),
     ] = None,
 ) -> None:
-    """Run leakage-free evaluation benchmarks for Phase 1 CPU baselines."""
+    """Run evaluation benchmarks for CPU baselines."""
     console = Console()
     err_console = Console(stderr=True)
 
-    _ensure_evaluation_on_path()
     try:
         from evaluation.benchmark import (
             WEAK_LABEL_WARNING_BANNER,
@@ -277,7 +261,7 @@ def eval_command(
     except ImportError as exc:
         err_console.print(
             "[red]Evaluation dependencies are unavailable.[/red] "
-            f"Run `uv sync --python 3.12 --extra eval` inside the repository ({exc})."
+            "Install ripot with the eval extra or sync a checkout with --extra eval."
         )
         raise typer.Exit(code=2) from exc
 
