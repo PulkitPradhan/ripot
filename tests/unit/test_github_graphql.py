@@ -5,6 +5,7 @@ from __future__ import annotations
 import httpx
 import pytest
 import respx
+from pydantic import SecretStr
 
 from ripot.github.client import GitHubClient
 from ripot.github.graphql import (
@@ -134,3 +135,31 @@ async def test_graphql_raises_on_top_level_errors_without_data() -> None:
             gql = GitHubGraphQLClient(client)
             with pytest.raises(GraphQLResponseError, match="Could not resolve"):
                 await gql.query("query { viewer { login } }")
+
+
+@pytest.mark.asyncio
+async def test_graphql_transport_validates_the_operation_at_send_boundary() -> None:
+    with respx.mock(assert_all_called=False) as mock_router:
+        route = mock_router.post("https://api.github.com/graphql").mock(
+            return_value=httpx.Response(200, json={})
+        )
+        async with GitHubClient() as client:
+            with pytest.raises(GraphQLReadOnlyError):
+                await client._post_validated_graphql({"query": "subscription { viewer { login } }"})
+        assert not route.called
+
+
+@pytest.mark.asyncio
+async def test_graphql_response_redacts_configured_credential() -> None:
+    secret = "fictional-local-credential"
+    payload = {"data": {"repository": {"description": f"prefix {secret} suffix"}}}
+    with respx.mock(assert_all_called=True) as router:
+        router.post("https://api.github.com/graphql").mock(
+            return_value=httpx.Response(200, json=payload)
+        )
+        async with GitHubClient(token=SecretStr(secret)) as client:
+            result = await GitHubGraphQLClient(client).query(
+                'query { repository(owner: "a", name: "b") { description } }'
+            )
+
+    assert result == {"repository": {"description": "prefix [REDACTED] suffix"}}

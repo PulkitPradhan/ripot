@@ -79,3 +79,16 @@ def test_training_guard_blocks_without_auth_and_ac_power() -> None:
         ensure_training_allowed(settings=authorized, power_status=ac_unknown)
 
     ensure_training_allowed(settings=authorized, power_status=ac_on)
+
+
+def test_dedicated_token_takes_precedence_over_compatibility_alias(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RIPOT_GITHUB_TOKEN", "dedicated-test-token")
+    monkeypatch.setenv("GITHUB_TOKEN", "compatibility-test-token")
+    monkeypatch.setenv("RIPOT_USE_GH_CLI", "true")
+    settings = Settings()
+    assert settings.github_token is not None
+    assert settings.github_token.get_secret_value() == "dedicated-test-token"
+    assert settings.use_gh_cli is True

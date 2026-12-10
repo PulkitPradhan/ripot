@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel
+
 from ripot.github.models import (
     CollectionRunRecord,
     IssueCommentRecord,
@@ -21,9 +23,29 @@ from ripot.github.models import (
     TimelineStatus,
     utc_now_iso,
 )
-from ripot.github.sanitizer import sanitize_optional_text, sanitize_text, scrub_secrets
+from ripot.github.sanitizer import (
+    sanitize_optional_text,
+    sanitize_text,
+    scrub_json,
+    scrub_raw_json,
+    scrub_secrets,
+)
 
 SCHEMA_VERSION = 2
+
+
+def _safe_cache_value(value: str | None) -> str | None:
+    """Drop sensitive or altered validators and continuation URLs."""
+    return value if value is not None and scrub_secrets(value) == value else None
+
+
+def _scrub_evidence_record[T: BaseModel](record: T) -> T:
+    fields = record.model_dump()
+    raw_json = fields.pop("raw_json")
+    clean_fields = scrub_json(fields)
+    clean_fields["raw_json"] = scrub_raw_json(raw_json)
+    return record.model_copy(update=clean_fields)
+
 
 _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (
@@ -313,13 +335,13 @@ class SQLiteStore:
             return None
         return CachedHTTPResponse(
             cache_key=str(row["cache_key"]),
-            url=str(row["url"]),
-            etag=row["etag"],
-            last_modified=row["last_modified"],
+            url=scrub_secrets(str(row["url"])),
+            etag=_safe_cache_value(row["etag"]),
+            last_modified=_safe_cache_value(row["last_modified"]),
             status_code=int(row["status_code"]),
-            body_json=str(row["body_json"]),
+            body_json=scrub_raw_json(str(row["body_json"])),
             fetched_at=str(row["fetched_at"]),
-            next_url=row["next_url"],
+            next_url=_safe_cache_value(row["next_url"]),
         )
 
     def put_http_cache(
@@ -336,7 +358,7 @@ class SQLiteStore:
     ) -> None:
         """Persist a cacheable HTTP response without storing any auth headers."""
         clean_url = scrub_secrets(url)
-        clean_next_url = scrub_secrets(next_url) if next_url else None
+        clean_next_url = _safe_cache_value(next_url)
         ts = fetched_at or utc_now_iso()
         with self.connection:
             self.connection.execute(
@@ -358,10 +380,10 @@ class SQLiteStore:
                 (
                     cache_key,
                     clean_url,
-                    etag,
-                    last_modified,
+                    _safe_cache_value(etag),
+                    _safe_cache_value(last_modified),
                     status_code,
-                    body_json,
+                    scrub_raw_json(body_json),
                     ts,
                     clean_next_url,
                 ),
@@ -378,7 +400,7 @@ class SQLiteStore:
     ) -> None:
         """Refresh timestamp and validator headers after a `304 Not Modified` hit."""
         ts = fetched_at or utc_now_iso()
-        clean_next_url = scrub_secrets(next_url) if next_url else None
+        clean_next_url = _safe_cache_value(next_url)
         with self.connection:
             self.connection.execute(
                 """
@@ -389,7 +411,13 @@ class SQLiteStore:
                     next_url = COALESCE(?, next_url)
                 WHERE cache_key = ?
                 """,
-                (ts, etag, last_modified, clean_next_url, cache_key),
+                (
+                    ts,
+                    _safe_cache_value(etag),
+                    _safe_cache_value(last_modified),
+                    clean_next_url,
+                    cache_key,
+                ),
             )
 
     # ------------------------------------------------------------------
@@ -398,6 +426,7 @@ class SQLiteStore:
 
     def upsert_repository(self, repo: RepositoryRecord) -> None:
         """Insert or update a repository metadata record idempotently."""
+        repo = _scrub_evidence_record(repo)
         with self.connection:
             self.connection.execute(
                 """
@@ -457,6 +486,7 @@ class SQLiteStore:
 
     def upsert_issue(self, issue: IssueRecord) -> None:
         """Insert or update an issue record idempotently."""
+        issue = _scrub_evidence_record(issue)
         with self.connection:
             self.connection.execute(
                 """
@@ -539,6 +569,7 @@ class SQLiteStore:
 
     def upsert_issue_comment(self, comment: IssueCommentRecord) -> None:
         """Insert or update an issue comment idempotently."""
+        comment = _scrub_evidence_record(comment)
         with self.connection:
             self.connection.execute(
                 """
@@ -581,6 +612,7 @@ class SQLiteStore:
 
     def upsert_timeline_event(self, event: TimelineEventRecord) -> None:
         """Insert or update a timeline event idempotently."""
+        event = _scrub_evidence_record(event)
         with self.connection:
             self.connection.execute(
                 """
@@ -624,6 +656,7 @@ class SQLiteStore:
 
     def upsert_pull_request(self, pr: PullRequestRecord) -> None:
         """Insert or update a pull request while preserving linked issue numbers."""
+        pr = _scrub_evidence_record(pr)
         with self.connection:
             existing = self.connection.execute(
                 """
@@ -1122,7 +1155,7 @@ class SQLiteStore:
                         "missing_evidence": missing_evidence,
                     },
                 }
-                handle.write(json.dumps(bundle, ensure_ascii=False) + "\n")
+                handle.write(json.dumps(scrub_json(bundle), ensure_ascii=False) + "\n")
                 count += 1
 
         return count
